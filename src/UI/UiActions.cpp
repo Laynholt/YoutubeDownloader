@@ -361,6 +361,8 @@ std::wstring LocalizedToolErrorText(const std::string& message) {
 
 std::wstring ProgressTaskFailureMessage(ProgressTaskKind kind) {
     switch (kind) {
+    case ProgressTaskKind::YandexLogin:
+        return L"dialog.yandex_login_failed";
     case ProgressTaskKind::CookieLogin:
         return L"dialog.cookies_login_failed";
     case ProgressTaskKind::AppUpdate:
@@ -381,6 +383,8 @@ std::wstring ProgressTaskFailureMessage(ProgressTaskKind kind) {
 
 std::wstring ProgressTaskUnknownErrorMessage(ProgressTaskKind kind) {
     switch (kind) {
+    case ProgressTaskKind::YandexLogin:
+        return L"dialog.yandex_login_failed";
     case ProgressTaskKind::CookieLogin:
         return L"dialog.cookies_login_failed";
     case ProgressTaskKind::AppUpdate:
@@ -401,6 +405,8 @@ std::wstring ProgressTaskUnknownErrorMessage(ProgressTaskKind kind) {
 
 std::wstring ProgressTaskSuccessMessage(ProgressTaskKind kind, bool whisperModelReady) {
     switch (kind) {
+    case ProgressTaskKind::YandexLogin:
+        return L"dialog.yandex_connected";
     case ProgressTaskKind::CookieLogin:
         return L"dialog.cookies_connected";
     case ProgressTaskKind::AppUpdate:

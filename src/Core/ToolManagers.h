@@ -73,6 +73,8 @@ struct WhisperModelInfo {
     std::wstring tags;
     std::wstring description;
     std::uint64_t sizeBytes = 0;
+    // Lowercase hex; when set, the downloaded file must match it.
+    std::wstring sha256;
     bool recommended = false;
     bool bestQuality = false;
 };

@@ -37,6 +37,7 @@ set(CORE_SOURCES
     src/Core/TranscriptionClient.cpp
     src/Core/Version.cpp
     src/Core/VoiceOverTranslationClient.cpp
+    src/Core/YandexAuth.cpp
     src/Core/YtDlpClient.cpp
     src/Platform/ProcessRunner.cpp
     src/Platform/WinHttpClient.cpp
@@ -57,6 +58,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(YoutubeDownloaderCore PUBLIC
+    bcrypt
     crypt32
     winhttp
     gdiplus

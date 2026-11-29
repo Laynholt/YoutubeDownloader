@@ -17,6 +17,8 @@ struct ProcessRunOptions {
     std::filesystem::path workingDirectory;
     DWORD timeoutMs = INFINITE;
     HANDLE cancelEvent = nullptr;
+    // Extra "NAME=value" entries added to the inherited environment of the child only.
+    std::vector<std::wstring> environment;
     std::function<void(const std::wstring&)> onStdoutLine;
     std::function<void(const std::wstring&)> onStderrLine;
 };

@@ -16,6 +16,7 @@
 #include "UiActions.h"
 #include "Version.h"
 #include "VoiceOverTranslationClient.h"
+#include "YandexAuth.h"
 #include "YtDlpClient.h"
 
 #include <atomic>
@@ -2012,6 +2013,18 @@ void TestWhisperModelCatalogAndPaths() {
         "large-v3-turbo download URL mismatch"
     );
     Require(turbo->sizeBytes > 1024ull * 1024ull * 1024ull, "large-v3-turbo should be larger than 1 GiB");
+    Require(turbo->sha256.empty(), "official models are not hash-pinned");
+
+    const auto russian = std::ranges::find_if(models, [](const WhisperModelInfo& model) {
+        return model.id == L"ru-turbo-q8_0";
+    });
+    Require(russian != models.end(), "Russian turbo fine-tune should be present");
+    Require(!russian->recommended, "Russian turbo must not replace the recommended model");
+    Require(
+        russian->downloadUrl.find(L"/resolve/3c34e5b0bf3fd8da9efc0e00a4c72ca1fc91b82f/") != std::wstring::npos,
+        "third-party model URL should be pinned to a commit"
+    );
+    Require(russian->sha256.size() == 64, "third-party model should carry a SHA-256");
 
     const fs::path root = fs::path(L"C:/Portable/YoutubeDownloader");
     const AppPaths paths(root);
@@ -2493,6 +2506,18 @@ void TestVoiceOverPathsAndVotHelperArguments() {
     Require(ContainsArg(args, L"--output"), "vot-helper output argument missing");
     Require(args.at(ArgIndex(args, L"--output") + 1) == paths.tempAudioPath.wstring(), "vot-helper output path mismatch");
     Require(ContainsArg(args, L"--force"), "vot-helper force argument missing");
+    Require(!ContainsArg(args, L"--lively-voice"), "lively voice must be off by default");
+
+    request.livelyVoice = true;
+    Require(!UsesLivelyVoice(request), "lively voice needs a Yandex token");
+    request.yandexToken = L"token";
+    Require(!UsesLivelyVoice(request), "lively voice is only for Russian");
+    request.targetLanguage = L"RU";
+    Require(UsesLivelyVoice(request), "lively voice should be used for Russian with a token");
+    Require(
+        ContainsArg(BuildVotHelperTranslateArguments(request, paths.tempAudioPath), L"--lively-voice"),
+        "vot-helper lively voice argument missing"
+    );
 
     const fs::path webm = root / L"Downloads" / L"Video One.webm";
     const VoiceOverTranslationPaths webmPaths = BuildVoiceOverPaths(webm, temp, L"RU");
@@ -2576,6 +2601,39 @@ void TestProcessRunnerCapturesOutputAndExitCode() {
     Require(result.exitCode == 7, "process exit code mismatch");
     Require(result.stdoutText.find(L"stdout-line") != std::wstring::npos, "stdout was not captured");
     Require(result.stderrText.find(L"stderr-line") != std::wstring::npos, "stderr was not captured");
+}
+
+void TestProcessRunnerPassesExtraEnvironment() {
+    ProcessRunOptions options;
+    options.executable = L"C:\\Windows\\System32\\cmd.exe";
+    options.arguments = {L"/C", L"echo [%YTD_TEST_VAR%] [%SystemRoot%]"};
+    options.timeoutMs = 5000;
+    options.environment = {L"YTD_TEST_VAR=hello"};
+
+    const ProcessRunResult result = ProcessRunner::Run(options);
+
+    Require(result.exitCode == 0, "environment fixture process failed");
+    Require(result.stdoutText.find(L"[hello]") != std::wstring::npos, "extra environment variable was not passed");
+    Require(result.stdoutText.find(L"[%SystemRoot%]") == std::wstring::npos, "inherited environment was lost");
+}
+
+void TestYandexAuthHelpers() {
+    // Expected value: base64url(sha256(verifier)) without padding, computed with Python hashlib.
+    Require(
+        YandexCodeChallenge("dBjftJeZ4CVP-mJ92K0kG-7aeqhLpyTdrtCnUJyHmXJXPh") == "imkY-WA_m8Wzmb9s8edTsCKJYMMm6SJWtC8M4KfQHtE",
+        "PKCE S256 challenge mismatch"
+    );
+    const YandexAuthLink link = CreateYandexAuthLink();
+    Require(link.codeVerifier.size() >= 43, "PKCE verifier too short");
+    Require(link.url.find(L"code_challenge=") != std::wstring::npos, "auth link should carry the PKCE challenge");
+    Require(CreateYandexAuthLink().codeVerifier != link.codeVerifier, "PKCE verifiers should be random");
+
+    Require(ExtractYandexConfirmationCode(L"  1234567 \r\n") == L"1234567", "plain code should be trimmed");
+    Require(
+        ExtractYandexConfirmationCode(L"https://oauth.yandex.ru/verification_code?state=x&code=abc123&cid=1") == L"abc123",
+        "code should be read from the verification URL"
+    );
+    Require(ExtractYandexConfirmationCode(L"not a code!") == L"", "invalid input should give an empty code");
 }
 
 void TestProcessRunnerEmitsEachOutputLineOnce() {
@@ -4553,6 +4611,8 @@ int main(int argc, char** argv) {
     TestVoiceOverFfmpegArguments();
     TestPostProcessingFfmpegModesAreDisabledForAudioOnlyMedia();
     TestProcessRunnerCapturesOutputAndExitCode();
+    TestProcessRunnerPassesExtraEnvironment();
+    TestYandexAuthHelpers();
     TestProcessRunnerEmitsEachOutputLineOnce();
     TestProcessRunnerCancelKillsChildProcessTree();
     TestYtDlpMetadataParsing();

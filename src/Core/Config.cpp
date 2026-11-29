@@ -355,6 +355,7 @@ AppConfig ConfigStore::Load(const AppPaths& paths) {
         config.maxParallelDownloads = IntFromJson(json, "max_parallel_downloads", config.maxParallelDownloads);
         config.maxParallelDownloads = std::clamp(config.maxParallelDownloads, 1, 10);
         config.autoUpdateApp = BoolFromJson(json, "auto_update_app", config.autoUpdateApp);
+        config.voiceOverLivelyVoice = BoolFromJson(json, "voice_over_lively_voice", config.voiceOverLivelyVoice);
         config.lastYtDlpCheckAt = WStringFromJson(json, "last_ytdlp_check_at", config.lastYtDlpCheckAt);
         config.lastYtDlpVersion = WStringFromJson(json, "last_ytdlp_version", config.lastYtDlpVersion);
     } catch (...) {
@@ -399,6 +400,7 @@ void ConfigStore::Save(const AppPaths& paths, const AppConfig& config) {
     json["subtitle_ffmpeg_mode"] = WideToUtf8(SubtitleFfmpegModeToConfigValue(config.subtitleFfmpegMode));
     json["max_parallel_downloads"] = config.maxParallelDownloads;
     json["auto_update_app"] = config.autoUpdateApp;
+    json["voice_over_lively_voice"] = config.voiceOverLivelyVoice;
     json["last_ytdlp_check_at"] = WideToUtf8(config.lastYtDlpCheckAt);
     json["last_ytdlp_version"] = WideToUtf8(config.lastYtDlpVersion);
 

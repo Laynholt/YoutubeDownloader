@@ -66,6 +66,7 @@ struct AppConfig {
     std::wstring voiceOverLanguage = L"ru";
     int voiceOverOriginalVolumePercent = 25;
     VoiceOverFfmpegMode voiceOverFfmpegMode = VoiceOverFfmpegMode::Off;
+    bool voiceOverLivelyVoice = false;
     SubtitleFfmpegMode subtitleFfmpegMode = SubtitleFfmpegMode::Off;
     int maxParallelDownloads = 3;
     bool autoUpdateApp = true;

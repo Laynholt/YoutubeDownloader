@@ -23,6 +23,8 @@ struct VoiceOverTranslationRequest {
     std::wstring targetLanguage = L"ru";
     int timeoutSeconds = 900;
     bool livelyVoice = false;
+    // Yandex OAuth token; lively voices are requested only with it and only for Russian.
+    std::wstring yandexToken;
     VoiceOverFfmpegMode ffmpegMode = VoiceOverFfmpegMode::Off;
     int originalVolumePercent = 25;
 };
@@ -56,6 +58,7 @@ std::vector<std::wstring> BuildVotHelperTranslateArguments(
     const VoiceOverTranslationRequest& request,
     const std::filesystem::path& outputAudioPath
 );
+bool UsesLivelyVoice(const VoiceOverTranslationRequest& request);
 std::vector<std::wstring> BuildVoiceOverAudioTrackArguments(
     const std::filesystem::path& mediaPath,
     const std::filesystem::path& translationAudioPath,

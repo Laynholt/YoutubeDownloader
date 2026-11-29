@@ -40,6 +40,7 @@ enum class WhisperCudaReadinessAction {
 
 enum class ProgressTaskKind {
     CookieLogin,
+    YandexLogin,
     FfmpegInstall,
     WhisperInstall,
     WhisperModelDownload,

@@ -10,6 +10,7 @@
 #include "UiActions.h"
 #include "UiRenderer.h"
 #include "VoiceOverTranslationClient.h"
+#include "YandexAuth.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -3359,6 +3360,10 @@ void Application::StartPostProcessingWorker(PendingPostProcessingOperation opera
                 request.targetLanguage = config.voiceOverLanguage;
                 request.ffmpegMode = config.voiceOverFfmpegMode;
                 request.originalVolumePercent = config.voiceOverOriginalVolumePercent;
+                request.livelyVoice = config.voiceOverLivelyVoice;
+                if (request.livelyVoice) {
+                    request.yandexToken = LoadYandexToken(paths);
+                }
 
                 VoiceOverTranslationCallbacks callbacks;
                 callbacks.onProgress = [&](double percent, const std::wstring& status) {

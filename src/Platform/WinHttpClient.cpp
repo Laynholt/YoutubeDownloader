@@ -143,7 +143,8 @@ DWORD QueryStatusCode(HINTERNET request) {
     return status;
 }
 
-HttpRequest OpenRequest(const std::wstring& url, int timeoutMs, int redirectsRemaining = 8) {
+HttpRequest OpenRequest(const std::wstring& url, int timeoutMs, int redirectsRemaining = 8,
+    const std::string* formBody = nullptr) {
     const UrlParts parts = CrackUrl(url);
     InternetHandle session(WinHttpOpen(
         L"YoutubeDownloader/" YTD_APP_VERSION_WIDE,
@@ -166,7 +167,7 @@ HttpRequest OpenRequest(const std::wstring& url, int timeoutMs, int redirectsRem
     DWORD flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
     InternetHandle request(WinHttpOpenRequest(
         connect.get(),
-        L"GET",
+        formBody ? L"POST" : L"GET",
         parts.path.c_str(),
         nullptr,
         WINHTTP_NO_REFERER,
@@ -185,7 +186,11 @@ HttpRequest OpenRequest(const std::wstring& url, int timeoutMs, int redirectsRem
         sizeof(redirectPolicy)
     );
 
-    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+    const wchar_t* formHeaders = L"Content-Type: application/x-www-form-urlencoded\r\n";
+    void* body = formBody ? const_cast<char*>(formBody->data()) : WINHTTP_NO_REQUEST_DATA;
+    const DWORD bodySize = formBody ? static_cast<DWORD>(formBody->size()) : 0;
+    if (!WinHttpSendRequest(request.get(), formBody ? formHeaders : WINHTTP_NO_ADDITIONAL_HEADERS,
+            formBody ? static_cast<DWORD>(-1L) : 0, body, bodySize, bodySize, 0) ||
         !WinHttpReceiveResponse(request.get(), nullptr)) {
         throw LastError("HTTP request failed");
     }
@@ -231,11 +236,7 @@ void ThrowIfCanceled(HANDLE cancelEvent) {
     }
 }
 
-} // namespace
-
-std::string WinHttpClient::GetString(const std::wstring& url, HANDLE cancelEvent, int timeoutMs) {
-    ThrowIfCanceled(cancelEvent);
-    HttpRequest request = OpenRequest(url, timeoutMs);
+std::string ReadAll(const HttpRequest& request, HANDLE cancelEvent) {
     std::string result;
     std::array<char, 8192> buffer = {};
 
@@ -258,6 +259,18 @@ std::string WinHttpClient::GetString(const std::wstring& url, HANDLE cancelEvent
     }
 
     return result;
+}
+
+} // namespace
+
+std::string WinHttpClient::GetString(const std::wstring& url, HANDLE cancelEvent, int timeoutMs) {
+    ThrowIfCanceled(cancelEvent);
+    return ReadAll(OpenRequest(url, timeoutMs), cancelEvent);
+}
+
+std::string WinHttpClient::PostForm(const std::wstring& url, const std::string& formBody, HANDLE cancelEvent, int timeoutMs) {
+    ThrowIfCanceled(cancelEvent);
+    return ReadAll(OpenRequest(url, timeoutMs, 0, &formBody), cancelEvent);
 }
 
 void WinHttpClient::DownloadFile(

@@ -7,10 +7,12 @@
 #include "ToolManagers.h"
 #include "UiActions.h"
 #include "UiRenderer.h"
+#include "YandexAuth.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <windowsx.h>
 
@@ -112,6 +114,7 @@ enum class DialogType {
 
 enum class ProgressMode {
     CookieLogin,
+    YandexLogin,
     FfmpegInstall,
     WhisperInstall,
     WhisperModelDownload,
@@ -119,6 +122,10 @@ enum class ProgressMode {
     DenoInstall,
     AppUpdate
 };
+
+bool IsLoginProgress(ProgressMode mode) {
+    return mode == ProgressMode::CookieLogin || mode == ProgressMode::YandexLogin;
+}
 
 enum class SettingsSection {
     Downloads,
@@ -183,6 +190,9 @@ enum DialogCommand {
     IdCookieBrowse = 165,
     IdDenoDetails = 166,
     IdDenoSetup = 167,
+    IdLivelyVoice = 168,
+    IdYandexSignOut = 169,
+    IdTextInput = 170,
     IdWhisperModelBase = 300,
     IdVotCandidateBase = 500
 };
@@ -319,6 +329,9 @@ struct DialogState {
     std::vector<UiLanguage> uiLanguages;
     std::vector<CookieBrowserOption> cookieBrowsers;
     CookieBrowserOption loginBrowser;
+    std::wstring* inputResult = nullptr;
+    std::wstring yandexCode;
+    std::string yandexCodeVerifier;
     std::wstring originalUiLanguage;
 };
 
@@ -449,8 +462,16 @@ RECT SettingsTranslationWorkflowCardRect(const DialogState* state, int width, in
     return SettingsStackCardRect(state, width, height, 0, kSettingsBehaviorCardHeight);
 }
 
+RECT SettingsTranslationLivelyCardRect(const DialogState* state, int width, int height) {
+    return SettingsCardBelow(SettingsTranslationWorkflowCardRect(state, width, height), kSettingsChoiceCardHeight);
+}
+
 RECT SettingsTranslationToolsCardRect(const DialogState* state, int width, int height) {
-    return SettingsCardBelow(SettingsTranslationWorkflowCardRect(state, width, height), 92);
+    return SettingsCardBelow(SettingsTranslationLivelyCardRect(state, width, height), 92);
+}
+
+bool IsYandexSignedIn(const DialogState* state) {
+    return state && state->paths && HasYandexToken(*state->paths);
 }
 
 int SettingsToolCardHeight(const DialogState* state, int index) {
@@ -1698,6 +1719,13 @@ void RefreshSettingsButtons(DialogState* state) {
     SetDarkButtonEnabled(state->window, IdVoiceModeMix, votReady && ffmpegReady);
     SetDarkButtonEnabled(state->window, IdVoiceVolumeMinus, votReady && ffmpegReady && state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Mix);
     SetDarkButtonEnabled(state->window, IdVoiceVolumePlus, votReady && ffmpegReady && state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Mix);
+    SetDarkButtonState(
+        state->window,
+        IdLivelyVoice,
+        state->workingConfig.voiceOverLivelyVoice,
+        state->workingConfig.voiceOverLivelyVoice ? L"dialog.lively_voices_on" : L"dialog.lively_voices_off"
+    );
+    SetDarkButtonEnabled(state->window, IdLivelyVoice, votReady);
     SetDarkButtonEnabled(state->window, IdTranscriptionOpenTools, ShowTranscriptionToolsCard(state));
     SetDarkButtonEnabled(state->window, IdTranslationOpenTools, ShowTranslationToolsCard(state));
 }
@@ -1808,9 +1836,19 @@ void ShowModal(DialogState* state, int width, int height) {
     RunModal(state->owner, window);
 }
 
+RECT MessageInputFrameRect(int width, int height) {
+    const int buttonY = height - kDialogPanelInset - kDialogButtonInset - kDialogButtonHeight;
+    return {24, buttonY - 56, width - 24, buttonY - 18};
+}
+
 void LayoutMessageDialog(DialogState* state, int width, int height) {
+    HWND input = GetDlgItem(state->window, IdTextInput);
     if (state->scrollText) {
-        MoveWindow(state->scrollText, 24, 92, width - 48, height - 168, TRUE);
+        MoveWindow(state->scrollText, 24, 92, width - 48, height - 168 - (input ? 60 : 0), TRUE);
+    }
+    if (input) {
+        const RECT inputRect = CenteredMainInputEditRect(MessageInputFrameRect(width, height));
+        MoveWindow(input, inputRect.left, inputRect.top, inputRect.right - inputRect.left, inputRect.bottom - inputRect.top, TRUE);
     }
 
     const int panelRight = width - kDialogPanelInset;
@@ -1970,7 +2008,7 @@ void LayoutProgressDialog(DialogState* state, int width, int height) {
     const int panelRight = width - kDialogPanelInset;
     const int panelBottom = height - kDialogPanelInset;
     if (state->scrollText) {
-        const int textBottom = state->progressMode == ProgressMode::CookieLogin
+        const int textBottom = IsLoginProgress(state->progressMode)
             ? panelBottom - kDialogButtonInset - kDialogButtonHeight - 12
             : height - 134;
         MoveWindow(state->scrollText, 24, 60, width - 48, std::max(40, textBottom - 60), TRUE);
@@ -2320,6 +2358,13 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
     if (voiceVolumePlus) {
         MoveWindow(voiceVolumePlus, card.left + kSettingsCardPadding + 118, voiceVolumeTop, 46, 34, FALSE);
     }
+    card = SettingsTranslationLivelyCardRect(state, width, height);
+    if (HWND lively = GetDlgItem(state->window, IdLivelyVoice)) {
+        MoveWindow(lively, card.right - kSettingsCardPadding - 260, card.top + kSettingsCardControlTop, 260, 34, FALSE);
+    }
+    if (HWND signOut = GetDlgItem(state->window, IdYandexSignOut)) {
+        MoveWindow(signOut, card.left + kSettingsCardPadding, card.top + kSettingsCardControlTop, 190, 34, FALSE);
+    }
     card = SettingsTranslationToolsCardRect(state, width, height);
     if (translationTools && ShowTranslationToolsCard(state)) {
         MoveWindow(translationTools, card.right - kSettingsCardPadding - 172, card.top + 28, 172, 34, FALSE);
@@ -2360,8 +2405,13 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
     );
     SetControlsVisible(state->window, {
         IdVoiceLanguageEdit, IdVoiceModeOff, IdVoiceModeTrack, IdVoiceModeMix,
-        IdVoiceVolumeMinus, IdVoiceVolumePlus
+        IdVoiceVolumeMinus, IdVoiceVolumePlus, IdLivelyVoice
     }, state->settingsSection == SettingsSection::Translation);
+    SetControlsVisible(
+        state->window,
+        {IdYandexSignOut},
+        state->settingsSection == SettingsSection::Translation && IsYandexSignedIn(state)
+    );
     SetControlsVisible(
         state->window,
         {IdTranslationOpenTools},
@@ -2437,6 +2487,9 @@ void DrawMessageDialog(DialogState* state, HDC dc, const RECT& client) {
             : L"dialog.application_information");
     RECT subtitleRect = {24, 56, client.right - 24, 82};
     DrawTextBlock(dc, subtitle, subtitleRect, kMutedTextColor, textFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (state->inputResult) {
+        UiRenderer::DrawInputFrame(dc, MessageInputFrameRect(client.right, client.bottom), kCookieInputColor);
+    }
 
     DeleteObject(titleFont);
     DeleteObject(textFont);
@@ -2646,7 +2699,7 @@ void DrawProgressDialog(DialogState* state, HDC dc, const RECT& client) {
     RECT titleRect = {24, 28, client.right - 24, 58};
     DrawTextBlock(dc, state->title, titleRect, kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    if (state->progressMode == ProgressMode::CookieLogin) {
+    if (IsLoginProgress(state->progressMode)) {
         DeleteObject(titleFont);
         DeleteObject(smallFont);
         return;
@@ -3010,6 +3063,14 @@ void DrawSettingsDialog(DialogState* state, HDC dc, const RECT& client) {
             textFont,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
         );
+        DrawSettingsCard(
+            dc,
+            SettingsTranslationLivelyCardRect(state, client.right, client.bottom),
+            L"dialog.lively_voices",
+            IsYandexSignedIn(state) ? L"dialog.lively_voices_signed_in" : L"dialog.lively_voices_description",
+            labelFont,
+            textFont
+        );
         if (ShowTranslationToolsCard(state)) {
             DrawSettingsCard(
                 dc,
@@ -3154,6 +3215,9 @@ void CreateMessageControls(DialogState* state) {
         HWND primaryButton = CreateDarkButton(state->window, state->instance, primaryText.c_str(), IdOk, true, false);
         AddDialogTooltip(state, laterButton, L"dialog.closes_the_window_without_continuing");
         AddDialogTooltip(state, primaryButton, L"dialog.runs_the_main_action_in_this_window");
+        if (state->inputResult) {
+            SetFocus(CreateSettingsEdit(state, IdTextInput, *state->inputResult));
+        }
         return;
     }
     if (state->type == DialogType::About) {
@@ -3205,6 +3269,8 @@ ProgressTaskKind ProgressKindFor(ProgressMode mode) {
     switch (mode) {
     case ProgressMode::CookieLogin:
         return ProgressTaskKind::CookieLogin;
+    case ProgressMode::YandexLogin:
+        return ProgressTaskKind::YandexLogin;
     case ProgressMode::AppUpdate:
         return ProgressTaskKind::AppUpdate;
     case ProgressMode::WhisperInstall:
@@ -3526,6 +3592,62 @@ bool ShowBrowserLoginProgress(DialogState* settings) {
     return saved;
 }
 
+bool ShowYandexLogin(DialogState* settings) {
+    if (!settings->paths) {
+        return false;
+    }
+    YandexAuthLink link;
+    try {
+        link = CreateYandexAuthLink();
+    } catch (...) {
+        ShowErrorDialog(settings->window, settings->instance, L"dialog.yandex_login", L"dialog.yandex_login_failed");
+        return false;
+    }
+    ShellExecuteW(settings->window, L"open", link.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+
+    std::wstring input;
+    std::wstring code;
+    while (code.empty()) {
+        auto* prompt = new DialogState{};
+        prompt->type = DialogType::Confirmation;
+        prompt->instance = settings->instance;
+        prompt->owner = settings->window;
+        prompt->title = L"dialog.yandex_login";
+        prompt->subtitle = L"dialog.yandex_login_subtitle";
+        prompt->message = L"dialog.yandex_login_instructions";
+        prompt->primaryButtonText = L"dialog.yandex_login_confirm";
+        prompt->cancelButtonText = L"dialog.cancel";
+        prompt->inputResult = &input;
+        bool confirmed = false;
+        prompt->savedResult = &confirmed;
+        ShowModal(prompt, 600, 400);
+        if (!confirmed) {
+            return false;
+        }
+        code = ExtractYandexConfirmationCode(input);
+        if (code.empty()) {
+            ShowErrorDialog(settings->window, settings->instance, L"dialog.yandex_login", L"dialog.yandex_code_required");
+        }
+    }
+
+    auto* state = new DialogState{};
+    state->type = DialogType::Progress;
+    state->progressMode = ProgressMode::YandexLogin;
+    state->instance = settings->instance;
+    state->owner = settings->window;
+    state->paths = settings->paths;
+    state->logger = settings->logger;
+    state->yandexCode = code;
+    state->yandexCodeVerifier = link.codeVerifier;
+    state->title = L"dialog.yandex_login";
+    state->message = L"dialog.yandex_login_saving";
+    state->cancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool saved = false;
+    state->savedResult = &saved;
+    ShowModal(state, 560, 270);
+    return saved;
+}
+
 void CreateProgressControls(DialogState* state) {
     state->scrollText = CreateScrollText(state->window, state->instance, state->message);
     HWND cancelButton = CreateDarkButton(state->window, state->instance, L"dialog.cancel", IdCancel, false, false);
@@ -3535,6 +3657,11 @@ void CreateProgressControls(DialogState* state) {
             [paths = *state->paths, browser = state->loginBrowser, cancel = state->cancelEvent, logger = state->logger](const ProgressReporter& report) {
                 ConnectBrowserCookies(paths, browser.id, browser.executable, cancel, logger,
                     [&report](const std::wstring& status) { report(0, 0, status); });
+            });
+    } else if (state->progressMode == ProgressMode::YandexLogin) {
+        StartProgressWorker(state, ProgressTaskKind::YandexLogin,
+            [paths = *state->paths, code = state->yandexCode, verifier = state->yandexCodeVerifier, cancel = state->cancelEvent](const ProgressReporter&) {
+                ConnectYandexAccount(paths, code, verifier, cancel);
             });
     } else if (state->progressMode == ProgressMode::AppUpdate) {
         StartAppUpdateWorker(state);
@@ -3690,6 +3817,16 @@ void CreateSettingsControls(DialogState* state) {
     );
     HWND minusButton = CreateDarkButton(state->window, state->instance, L"-", IdParallelMinus, false);
     HWND plusButton = CreateDarkButton(state->window, state->instance, L"+", IdParallelPlus, false);
+    HWND livelyVoiceButton = CreateDarkButton(
+        state->window,
+        state->instance,
+        state->workingConfig.voiceOverLivelyVoice ? L"dialog.lively_voices_on" : L"dialog.lively_voices_off",
+        IdLivelyVoice,
+        state->workingConfig.voiceOverLivelyVoice
+    );
+    HWND yandexSignOutButton = CreateDarkButton(state->window, state->instance, L"dialog.yandex_sign_out", IdYandexSignOut, false);
+    AddDialogTooltip(state, livelyVoiceButton, L"dialog.lively_voices_tooltip");
+    AddDialogTooltip(state, yandexSignOutButton, L"dialog.yandex_sign_out_tooltip");
     HWND checkUpdatesButton = CreateDarkButton(state->window, state->instance, L"dialog.check_for_updates", IdCheckUpdates, false);
     HWND cancelButton = CreateDarkButton(state->window, state->instance, L"dialog.cancel", IdCancel, false, false);
     HWND saveButton = CreateDarkButton(state->window, state->instance, L"dialog.save", IdOk, true, false);
@@ -3963,8 +4100,8 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
 
     case WM_CTLCOLOREDIT:
         if (state &&
-            state->type == DialogType::Settings &&
-            reinterpret_cast<HWND>(lParam) == GetDlgItem(window, IdCookiePathEdit)) {
+            ((state->type == DialogType::Settings && reinterpret_cast<HWND>(lParam) == GetDlgItem(window, IdCookiePathEdit)) ||
+             (state->inputResult && reinterpret_cast<HWND>(lParam) == GetDlgItem(window, IdTextInput)))) {
             HDC editDc = reinterpret_cast<HDC>(wParam);
             SetBkColor(editDc, kCookieInputColor);
             SetTextColor(editDc, kTextColor);
@@ -4296,6 +4433,24 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             case IdAutoUpdate:
                 state->workingConfig.autoUpdateApp = !state->workingConfig.autoUpdateApp;
                 RefreshSettingsButtons(state);
+                return 0;
+            case IdLivelyVoice:
+                if (!state->workingConfig.voiceOverLivelyVoice && !IsYandexSignedIn(state) && !ShowYandexLogin(state)) {
+                    return 0;
+                }
+                state->workingConfig.voiceOverLivelyVoice = !state->workingConfig.voiceOverLivelyVoice;
+                relayoutSettingsCards();
+                RefreshSettingsButtons(state);
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            case IdYandexSignOut:
+                if (state->paths) {
+                    RemoveYandexToken(*state->paths);
+                }
+                state->workingConfig.voiceOverLivelyVoice = false;
+                relayoutSettingsCards();
+                RefreshSettingsButtons(state);
+                InvalidateRect(window, nullptr, FALSE);
                 return 0;
             case IdUiLanguage:
                 ShowSettingsComboMenu(state, GetDlgItem(window, IdUiLanguage), SettingsComboTarget::Interface);
@@ -4708,6 +4863,9 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                         *state->savedResult = true;
                     }
                 } else if ((state->type == DialogType::Confirmation || state->type == DialogType::AffectedFiles) && state->savedResult) {
+                    if (state->inputResult) {
+                        *state->inputResult = GetChildText(window, IdTextInput);
+                    }
                     *state->savedResult = true;
                 }
                 DestroyWindow(window);
@@ -4762,7 +4920,7 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     DestroyWindow(window);
                     return 0;
                 }
-                if (state->progressMode == ProgressMode::CookieLogin) {
+                if (IsLoginProgress(state->progressMode)) {
                     // Non-blocking confirmation: show success briefly, then close on its own.
                     SetTimer(window, kCookieLoginCloseTimer, 2000, nullptr);
                 }

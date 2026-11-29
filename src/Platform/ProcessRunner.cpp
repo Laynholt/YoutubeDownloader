@@ -2,10 +2,12 @@
 
 #include "BackendText.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -179,6 +181,30 @@ UniqueHandle CreateKillOnCloseJob() {
     return job;
 }
 
+// Builds a Unicode environment block: the current environment plus the extra entries.
+std::wstring BuildEnvironmentBlock(const std::vector<std::wstring>& extra) {
+    std::wstring block;
+    if (wchar_t* current = GetEnvironmentStringsW()) {
+        for (const wchar_t* entry = current; *entry; entry += wcslen(entry) + 1) {
+            const std::wstring_view text(entry);
+            const bool overridden = std::ranges::any_of(extra, [text](const std::wstring& item) {
+                const size_t equals = item.find(L'=');
+                return equals != std::wstring::npos && text.size() > equals && text[equals] == L'=' &&
+                    CompareStringOrdinal(text.data(), static_cast<int>(equals), item.data(), static_cast<int>(equals), TRUE) == CSTR_EQUAL;
+            });
+            if (!overridden) {
+                block.append(text).push_back(L'\0');
+            }
+        }
+        FreeEnvironmentStringsW(current);
+    }
+    for (const std::wstring& entry : extra) {
+        block.append(entry).push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
 } // namespace
 
 ProcessRunResult ProcessRunner::Run(const ProcessRunOptions& options) {
@@ -206,6 +232,7 @@ ProcessRunResult ProcessRunner::Run(const ProcessRunOptions& options) {
     std::wstring commandLine = BuildCommandLine(options);
     std::wstring workingDirectory = options.workingDirectory.empty() ? L"" : options.workingDirectory.wstring();
     UniqueHandle job = CreateKillOnCloseJob();
+    std::wstring environment = options.environment.empty() ? L"" : BuildEnvironmentBlock(options.environment);
 
     const BOOL created = CreateProcessW(
         nullptr,
@@ -213,8 +240,8 @@ ProcessRunResult ProcessRunner::Run(const ProcessRunOptions& options) {
         nullptr,
         nullptr,
         TRUE,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED,
-        nullptr,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+        environment.empty() ? nullptr : environment.data(),
         workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
         &startup,
         &process

@@ -813,7 +813,7 @@ std::vector<WhisperModelInfo> WhisperManager::ModelCatalog() {
         return info;
     };
 
-    return {
+    std::vector<WhisperModelInfo> models = {
         model(L"tiny", L"Tiny", L"ggml-tiny.bin", 75ull * mib, L"tools.very_fast_low_quality_75_mib", L"tools.minimal_model_for_weak_pcs_and_quick_drafts"),
         model(L"base", L"Base", L"ggml-base.bin", 142ull * mib, L"tools.fast_basic_quality_142_mib", L"tools.small_model_when_speed_matters_most"),
         model(L"small", L"Small", L"ggml-small.bin", 466ull * mib, L"tools.balanced_better_than_base_466_mib", L"tools.good_compromise_for_short_videos"),
@@ -826,6 +826,22 @@ std::vector<WhisperModelInfo> WhisperManager::ModelCatalog() {
         model(L"large-v3-q5_0", L"Large v3 q5_0", L"ggml-large-v3-q5_0.bin", 1080ull * mib, L"tools.compact_large_high_quality_slower", L"tools.compressed_large_v3_without_the_full_2_9_gib_size"),
         model(L"large-v3-turbo-q8_0", L"Large v3 Turbo q8_0", L"ggml-large-v3-turbo-q8_0.bin", 835ull * mib, L"tools.balanced_compression_better_than_q5", L"tools.compressed_turbo_with_less_quality_loss_than_q5")
     };
+
+    // Community Russian fine-tune of large-v3-turbo (coriollon, Apache-2.0). Only a third-party
+    // ggml mirror exists, so the URL is pinned to a commit and the file is checked by hash.
+    WhisperModelInfo russianTurbo = model(
+        L"ru-turbo-q8_0",
+        L"Russian Turbo q8_0",
+        L"ggml-coriollon-ru-turbo-q8_0.bin",
+        834ull * mib,
+        L"tools.russian_only_more_accurate_than_turbo",
+        L"tools.turbo_fine_tuned_on_russian_speech"
+    );
+    russianTurbo.downloadUrl =
+        L"https://huggingface.co/linkstar612/polyvox-whisper-ggml/resolve/3c34e5b0bf3fd8da9efc0e00a4c72ca1fc91b82f/ggml-coriollon-ru-turbo-q8_0.bin";
+    russianTurbo.sha256 = L"5f6b56343965bf019610f08abce4914c0d6012981d15bb6271adf049e1ca1be8";
+    models.push_back(std::move(russianTurbo));
+    return models;
 }
 
 std::filesystem::path WhisperManager::ModelPath(const AppPaths& paths, const WhisperModelInfo& model) {
@@ -1093,6 +1109,9 @@ std::filesystem::path WhisperManager::DownloadModel(
 
     if (cancelEvent && WaitForSingleObject(cancelEvent, 0) == WAIT_OBJECT_0) {
         throw std::runtime_error("operation canceled");
+    }
+    if (!model.sha256.empty() && FileSha256Hex(tmp) != model.sha256) {
+        throw std::runtime_error("whisper model checksum validation failed");
     }
 
     std::filesystem::rename(tmp, target, ec);

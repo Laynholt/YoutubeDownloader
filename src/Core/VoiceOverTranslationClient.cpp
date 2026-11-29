@@ -211,10 +211,15 @@ std::vector<std::wstring> BuildVotHelperTranslateArguments(
         outputAudioPath.wstring(),
         L"--force"
     };
-    if (request.livelyVoice) {
+    if (UsesLivelyVoice(request)) {
         args.push_back(L"--lively-voice");
     }
     return args;
+}
+
+bool UsesLivelyVoice(const VoiceOverTranslationRequest& request) {
+    // VOT offers lively voices only for translation into Russian.
+    return request.livelyVoice && !request.yandexToken.empty() && SafeLanguageForFile(request.targetLanguage) == L"ru";
 }
 
 std::vector<std::wstring> BuildVoiceOverAudioTrackArguments(
@@ -317,8 +322,21 @@ VoiceOverTranslationResult VoiceOverTranslationClient::Translate(
     };
     vot.onStdoutLine = handleVotLine;
     vot.onStderrLine = handleVotLine;
+    if (UsesLivelyVoice(request)) {
+        vot.environment = {L"VOT_API_TOKEN=" + request.yandexToken};
+    }
 
-    const ProcessRunResult translated = ProcessRunner::Run(vot);
+    ProcessRunResult translated = ProcessRunner::Run(vot);
+    if (!translated.canceled && translated.exitCode != 0 && UsesLivelyVoice(request)) {
+        // Lively voices fail for unsupported videos or an expired sign-in; the regular voice still works.
+        VoiceOverTranslationRequest regular = request;
+        regular.livelyVoice = false;
+        vot.arguments = BuildVotHelperTranslateArguments(regular, paths.tempAudioPath);
+        vot.environment.clear();
+        std::filesystem::remove(paths.tempAudioPath, ec);
+        ec.clear();
+        translated = ProcessRunner::Run(vot);
+    }
     if (translated.canceled) {
         return Canceled({paths.tempAudioPath});
     }
