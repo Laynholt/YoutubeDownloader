@@ -182,6 +182,7 @@ VoiceOverTranslationPaths BuildVoiceOverPaths(
     paths.finalAudioPath = PathWithSuffix(mediaPath.parent_path(), stem, suffix, L".mp3");
     paths.tempVideoPath = PathWithSuffix(tempDirectory, stem, suffix, extension);
     paths.finalVideoPath = mediaPath;
+    paths.uploadAudioPath = PathWithSuffix(tempDirectory, stem, L".vot-upload", L".webm");
     return paths;
 }
 
@@ -195,7 +196,8 @@ std::wstring VoiceOverAudioCodecForOutput(const std::filesystem::path& outputVid
 
 std::vector<std::wstring> BuildVotHelperTranslateArguments(
     const VoiceOverTranslationRequest& request,
-    const std::filesystem::path& outputAudioPath
+    const std::filesystem::path& outputAudioPath,
+    const std::filesystem::path& uploadAudioPath
 ) {
     std::vector<std::wstring> args = {
         L"translate",
@@ -214,7 +216,33 @@ std::vector<std::wstring> BuildVotHelperTranslateArguments(
     if (UsesLivelyVoice(request)) {
         args.push_back(L"--lively-voice");
     }
+    if (!uploadAudioPath.empty()) {
+        args.push_back(L"--audio-file");
+        args.push_back(uploadAudioPath.wstring());
+    }
     return args;
+}
+
+std::vector<std::wstring> BuildVotUploadAudioArguments(
+    const std::filesystem::path& mediaPath,
+    const std::filesystem::path& uploadAudioPath
+) {
+    // Mono 48k Opus: Yandex only needs speech, and a 20-minute video stays under 8 MB.
+    return {
+        L"-y",
+        L"-i",
+        mediaPath.wstring(),
+        L"-vn",
+        L"-map",
+        L"0:a:0",
+        L"-ac",
+        L"1",
+        L"-c:a",
+        L"libopus",
+        L"-b:a",
+        L"48k",
+        uploadAudioPath.wstring()
+    };
 }
 
 bool UsesLivelyVoice(const VoiceOverTranslationRequest& request) {
@@ -312,9 +340,29 @@ VoiceOverTranslationResult VoiceOverTranslationClient::Translate(
 
     EmitVoiceOverProgress(callbacks, 5.0, L"voiceover.getting_translation");
 
+    // Yandex can't fetch new YouTube videos itself and fails them unless the client uploads the audio.
+    // Without ffmpeg or an audio stream the helper still works for videos Yandex already knows.
+    std::filesystem::path uploadAudioPath;
+    if (IsRegularFile(request.ffmpegExePath)) {
+        ProcessRunOptions extract;
+        extract.executable = request.ffmpegExePath;
+        extract.arguments = BuildVotUploadAudioArguments(request.mediaPath, paths.uploadAudioPath);
+        extract.timeoutMs = INFINITE;
+        extract.cancelEvent = cancelEvent;
+        const ProcessRunResult extracted = ProcessRunner::Run(extract);
+        if (extracted.canceled) {
+            return Canceled({paths.uploadAudioPath});
+        }
+        if (extracted.exitCode == 0 && IsRegularFile(paths.uploadAudioPath)) {
+            uploadAudioPath = paths.uploadAudioPath;
+        } else {
+            std::filesystem::remove(paths.uploadAudioPath, ec);
+            ec.clear();
+        }
+    }
+
     ProcessRunOptions vot;
     vot.executable = request.votExePath;
-    vot.arguments = BuildVotHelperTranslateArguments(request, paths.tempAudioPath);
     vot.timeoutMs = INFINITE;
     vot.cancelEvent = cancelEvent;
     const auto handleVotLine = [&callbacks](const std::wstring&) {
@@ -322,20 +370,35 @@ VoiceOverTranslationResult VoiceOverTranslationClient::Translate(
     };
     vot.onStdoutLine = handleVotLine;
     vot.onStderrLine = handleVotLine;
-    if (UsesLivelyVoice(request)) {
-        vot.environment = {L"VOT_API_TOKEN=" + request.yandexToken};
-    }
 
-    ProcessRunResult translated = ProcessRunner::Run(vot);
+    const auto runVot = [&](const VoiceOverTranslationRequest& attempt) {
+        vot.arguments = BuildVotHelperTranslateArguments(attempt, paths.tempAudioPath, uploadAudioPath);
+        vot.environment.clear();
+        if (UsesLivelyVoice(attempt)) {
+            vot.environment = {L"VOT_API_TOKEN=" + attempt.yandexToken};
+        }
+        std::filesystem::remove(paths.tempAudioPath, ec);
+        ec.clear();
+        ProcessRunResult result = ProcessRunner::Run(vot);
+        const bool oldHelper = (result.stdoutText + result.stderrText).find(L"--audio-file") != std::wstring::npos;
+        if (!result.canceled && result.exitCode != 0 && !uploadAudioPath.empty() && oldHelper) {
+            // vot-helper before 2.4.20-r2 rejects --audio-file; run it the old way.
+            vot.arguments = BuildVotHelperTranslateArguments(attempt, paths.tempAudioPath);
+            result = ProcessRunner::Run(vot);
+        }
+        return result;
+    };
+
+    ProcessRunResult translated = runVot(request);
     if (!translated.canceled && translated.exitCode != 0 && UsesLivelyVoice(request)) {
         // Lively voices fail for unsupported videos or an expired sign-in; the regular voice still works.
         VoiceOverTranslationRequest regular = request;
         regular.livelyVoice = false;
-        vot.arguments = BuildVotHelperTranslateArguments(regular, paths.tempAudioPath);
-        vot.environment.clear();
-        std::filesystem::remove(paths.tempAudioPath, ec);
+        translated = runVot(regular);
+    }
+    if (!uploadAudioPath.empty()) {
+        std::filesystem::remove(uploadAudioPath, ec);
         ec.clear();
-        translated = ProcessRunner::Run(vot);
     }
     if (translated.canceled) {
         return Canceled({paths.tempAudioPath});

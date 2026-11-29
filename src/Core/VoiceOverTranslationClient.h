@@ -47,6 +47,8 @@ struct VoiceOverTranslationPaths {
     std::filesystem::path finalAudioPath;
     std::filesystem::path tempVideoPath;
     std::filesystem::path finalVideoPath;
+    // The media's audio, uploaded to Yandex when it has no audio of the video yet (new videos).
+    std::filesystem::path uploadAudioPath;
 };
 
 VoiceOverTranslationPaths BuildVoiceOverPaths(
@@ -56,7 +58,12 @@ VoiceOverTranslationPaths BuildVoiceOverPaths(
 );
 std::vector<std::wstring> BuildVotHelperTranslateArguments(
     const VoiceOverTranslationRequest& request,
-    const std::filesystem::path& outputAudioPath
+    const std::filesystem::path& outputAudioPath,
+    const std::filesystem::path& uploadAudioPath = {}
+);
+std::vector<std::wstring> BuildVotUploadAudioArguments(
+    const std::filesystem::path& mediaPath,
+    const std::filesystem::path& uploadAudioPath
 );
 bool UsesLivelyVoice(const VoiceOverTranslationRequest& request);
 std::vector<std::wstring> BuildVoiceOverAudioTrackArguments(

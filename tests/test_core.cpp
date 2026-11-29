@@ -2519,6 +2519,16 @@ void TestVoiceOverPathsAndVotHelperArguments() {
         "vot-helper lively voice argument missing"
     );
 
+    Require(paths.uploadAudioPath == temp / L"Video One.vot-upload.webm", "vot upload audio path mismatch");
+    Require(!ContainsArg(args, L"--audio-file"), "vot-helper should not get --audio-file without extracted audio");
+    const std::vector<std::wstring> uploadArgs = BuildVotHelperTranslateArguments(request, paths.tempAudioPath, paths.uploadAudioPath);
+    Require(ContainsArg(uploadArgs, L"--audio-file"), "vot-helper audio file argument missing");
+    Require(uploadArgs.at(ArgIndex(uploadArgs, L"--audio-file") + 1) == paths.uploadAudioPath.wstring(), "vot-helper audio file path mismatch");
+    const std::vector<std::wstring> extractArgs = BuildVotUploadAudioArguments(media, paths.uploadAudioPath);
+    Require(extractArgs.at(ArgIndex(extractArgs, L"-i") + 1) == media.wstring(), "vot upload audio input mismatch");
+    Require(ContainsArg(extractArgs, L"-vn") && ContainsArg(extractArgs, L"libopus"), "vot upload audio should be Opus without video");
+    Require(extractArgs.back() == paths.uploadAudioPath.wstring(), "vot upload audio output mismatch");
+
     const fs::path webm = root / L"Downloads" / L"Video One.webm";
     const VoiceOverTranslationPaths webmPaths = BuildVoiceOverPaths(webm, temp, L"RU");
     Require(webmPaths.tempVideoPath == temp / L"Video One.vot.ru.webm", "temporary WebM voice-over video path mismatch");
