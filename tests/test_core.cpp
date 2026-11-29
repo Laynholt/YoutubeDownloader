@@ -900,6 +900,48 @@ void TestPostProcessingSidecarCommitPreservesExistingDestinationOnFailure() {
         staged.c_str(),
         GENERIC_READ,
         0,
+// Set YOUTUBEDOWNLOADER_TEST_OTHER_DRIVE_DIR to a folder on another drive than %TEMP% to run this.
+void TestPostProcessingOriginalMediaReplacementAcrossDrives() {
+    wchar_t otherDrive[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"YOUTUBEDOWNLOADER_TEST_OTHER_DRIVE_DIR", otherDrive, MAX_PATH) == 0) {
+        return;
+    }
+    const fs::path tempRoot = MakeTempRoot(L"YoutubeDownloaderTests_PostProcessingReplaceAcrossDrives");
+    const fs::path otherRoot = fs::path(otherDrive) / L"YoutubeDownloaderTests_ReplaceAcrossDrives";
+    Require(tempRoot.root_name() != otherRoot.root_name(), "cross-drive fixture must be on another drive than TEMP");
+    fs::remove_all(otherRoot);
+    fs::create_directories(otherRoot);
+
+    auto writeText = [](const fs::path& path, const std::string& text) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+    };
+    auto readText = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+
+    const fs::path original = otherRoot / L"video.mp4";
+    const fs::path replacement = tempRoot / L"video.tmp.mp4";
+    writeText(original, "original video");
+    writeText(replacement, "processed video");
+    Require(ReplaceOriginalMediaWithPostProcessedFile(replacement, original), "cross-drive replacement should succeed");
+    Require(readText(original) == "processed video", "cross-drive replacement should write processed content");
+    Require(!fs::exists(replacement), "cross-drive replacement should remove the temp media");
+
+    const fs::path missingOriginal = otherRoot / L"new.mp4";
+    writeText(replacement, "new video");
+    Require(ReplaceOriginalMediaWithPostProcessedFile(replacement, missingOriginal), "cross-drive move should succeed");
+    Require(readText(missingOriginal) == "new video", "cross-drive move should write the media");
+
+    std::size_t leftovers = 0;
+    for (const auto& entry : fs::directory_iterator(otherRoot)) {
+        leftovers += entry.path().extension() == L".tmp" ? 1 : 0;
+    }
+    Require(leftovers == 0, "cross-drive replacement should not leave temp files next to the original");
+    fs::remove_all(otherRoot);
+}
+
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
@@ -4593,6 +4635,7 @@ int main(int argc, char** argv) {
     TestYtDlpExistingMediaFallbackFindsFileByVideoId();
     TestDownloadQueueDefaultExecutorRecordsMergedOutputFallback();
     TestYtDlpProcessLineParsing();
+    TestPostProcessingOriginalMediaReplacementAcrossDrives();
     TestYtDlpProgressParsing();
     TestGitHubReleaseParsing();
     TestYtDlpUpdateDecision();

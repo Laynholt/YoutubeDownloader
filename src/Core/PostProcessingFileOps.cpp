@@ -26,30 +26,15 @@ bool ReplaceOriginalMediaWithPostProcessedFile(
         return false;
     }
 
-    std::error_code ec;
-    if (!IsRegularFile(original)) {
-        std::filesystem::rename(replacement, original, ec);
-        return !ec && IsRegularFile(original);
-    }
-
-    const BOOL replaced = ReplaceFileW(
-        original.c_str(),
-        replacement.c_str(),
-        nullptr,
-        0,
-        nullptr,
-        nullptr
-    );
-    if (replaced) {
+    if (IsRegularFile(original) &&
+        ReplaceFileW(original.c_str(), replacement.c_str(), nullptr, 0, nullptr, nullptr)) {
         return true;
     }
-
-    const BOOL moved = MoveFileExW(
-        replacement.c_str(),
-        original.c_str(),
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-    );
-    return moved && IsRegularFile(original);
+    if (MoveFileExW(replacement.c_str(), original.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return IsRegularFile(original);
+    }
+    // The temp folder can be on another drive than the video: copy next to the original, then swap on that drive.
+    return GetLastError() == ERROR_NOT_SAME_DEVICE && CommitPostProcessingSidecarFile(replacement, original);
 }
 
 bool CommitPostProcessingSidecarFile(
