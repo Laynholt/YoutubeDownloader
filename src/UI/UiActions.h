@@ -170,6 +170,18 @@ std::vector<std::filesystem::path> BuildVoiceOverAffectedFiles(
     const VoiceOverTranslationPaths& paths,
     VoiceOverFfmpegMode ffmpegMode
 );
+
+// What the confirmation before transcription or translation says; texts are localization keys.
+struct AffectedFilesPrompt {
+    bool translation = false;
+    std::wstring title;
+    std::wstring description;
+    std::wstring confirmText;
+    // The source media, changed in place; every other listed file is replaced.
+    std::filesystem::path changedMedia;
+};
+AffectedFilesPrompt BuildTranscriptionPrompt(SubtitleFfmpegMode subtitleMode, const std::filesystem::path& mediaPath);
+AffectedFilesPrompt BuildVoiceOverPrompt(VoiceOverFfmpegMode ffmpegMode, const std::filesystem::path& mediaPath);
 SubtitleFfmpegMode EffectiveSubtitleFfmpegModeForMedia(
     SubtitleFfmpegMode mode,
     const std::wstring& mediaKind,

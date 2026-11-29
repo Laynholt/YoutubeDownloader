@@ -3123,7 +3123,8 @@ void Application::StartPostProcessing(int taskId, int action) {
             transcriptPaths,
             config.subtitleFfmpegMode
         );
-        if (!ShowAffectedFilesOverwriteDialog(m_window, m_instance, L"app.overwrite_transcription", affectedFiles)) {
+        const AffectedFilesPrompt prompt = BuildTranscriptionPrompt(config.subtitleFfmpegMode, transcriptPaths.finalVideoPath);
+        if (!ShowAffectedFilesOverwriteDialog(m_window, m_instance, prompt, affectedFiles)) {
             return;
         }
         approvedAffectedFiles = affectedFiles;
@@ -3163,7 +3164,8 @@ void Application::StartPostProcessing(int taskId, int action) {
             voicePaths,
             config.voiceOverFfmpegMode
         );
-        if (!ShowAffectedFilesOverwriteDialog(m_window, m_instance, L"app.overwrite_translation", affectedFiles)) {
+        const AffectedFilesPrompt prompt = BuildVoiceOverPrompt(config.voiceOverFfmpegMode, voicePaths.finalVideoPath);
+        if (!ShowAffectedFilesOverwriteDialog(m_window, m_instance, prompt, affectedFiles)) {
             return;
         }
         approvedAffectedFiles = affectedFiles;

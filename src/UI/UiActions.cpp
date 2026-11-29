@@ -538,6 +538,37 @@ std::vector<std::filesystem::path> BuildVoiceOverAffectedFiles(
     return affected;
 }
 
+AffectedFilesPrompt BuildTranscriptionPrompt(SubtitleFfmpegMode subtitleMode, const std::filesystem::path& mediaPath) {
+    AffectedFilesPrompt prompt;
+    prompt.title = L"app.transcribe_the_video";
+    prompt.confirmText = L"actions.transcribe";
+    prompt.description = subtitleMode == SubtitleFfmpegMode::SubtitleTrack
+        ? L"app.transcription_adds_a_subtitle_track"
+        : subtitleMode == SubtitleFfmpegMode::BurnIn
+        ? L"app.transcription_burns_subtitles_into_the_picture"
+        : L"app.transcription_saves_text_and_srt";
+    if (subtitleMode != SubtitleFfmpegMode::Off) {
+        prompt.changedMedia = mediaPath;
+    }
+    return prompt;
+}
+
+AffectedFilesPrompt BuildVoiceOverPrompt(VoiceOverFfmpegMode ffmpegMode, const std::filesystem::path& mediaPath) {
+    AffectedFilesPrompt prompt;
+    prompt.translation = true;
+    prompt.title = L"app.translate_the_video";
+    prompt.confirmText = L"actions.translate";
+    prompt.description = ffmpegMode == VoiceOverFfmpegMode::AudioTrack
+        ? L"app.translation_adds_an_audio_track"
+        : ffmpegMode == VoiceOverFfmpegMode::Mix
+        ? L"app.translation_mixes_with_the_original_sound"
+        : L"app.translation_saves_a_separate_mp3";
+    if (ffmpegMode != VoiceOverFfmpegMode::Off) {
+        prompt.changedMedia = mediaPath;
+    }
+    return prompt;
+}
+
 SubtitleFfmpegMode EffectiveSubtitleFfmpegModeForMedia(
     SubtitleFfmpegMode mode,
     const std::wstring& mediaKind,

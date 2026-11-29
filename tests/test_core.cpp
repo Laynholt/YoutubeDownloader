@@ -551,6 +551,28 @@ void TestPostProcessingModeDisplayText() {
     );
 }
 
+void TestAffectedFilesPrompts() {
+    const fs::path media = L"C:\\Videos\\clip.mp4";
+
+    const AffectedFilesPrompt track = BuildVoiceOverPrompt(VoiceOverFfmpegMode::AudioTrack, media);
+    Require(track.translation && track.confirmText == L"actions.translate", "translation prompt should confirm with Translate");
+    Require(track.description == L"app.translation_adds_an_audio_track", "audio track translation description mismatch");
+    Require(track.changedMedia == media, "audio track translation changes the video in place");
+    Require(BuildVoiceOverPrompt(VoiceOverFfmpegMode::Mix, media).description == L"app.translation_mixes_with_the_original_sound",
+        "mixed translation description mismatch");
+    const AffectedFilesPrompt mp3Only = BuildVoiceOverPrompt(VoiceOverFfmpegMode::Off, media);
+    Require(mp3Only.description == L"app.translation_saves_a_separate_mp3", "MP3-only translation description mismatch");
+    Require(mp3Only.changedMedia.empty(), "MP3-only translation does not change the video");
+
+    const AffectedFilesPrompt subtitles = BuildTranscriptionPrompt(SubtitleFfmpegMode::SubtitleTrack, media);
+    Require(!subtitles.translation && subtitles.confirmText == L"actions.transcribe", "transcription prompt should confirm with Transcribe");
+    Require(subtitles.description == L"app.transcription_adds_a_subtitle_track", "subtitle track description mismatch");
+    Require(subtitles.changedMedia == media, "subtitle track changes the video in place");
+    Require(BuildTranscriptionPrompt(SubtitleFfmpegMode::BurnIn, media).description == L"app.transcription_burns_subtitles_into_the_picture",
+        "burn-in description mismatch");
+    Require(BuildTranscriptionPrompt(SubtitleFfmpegMode::Off, media).changedMedia.empty(), "file-only transcription does not change the video");
+}
+
 void TestPostProcessingQueueStatusText() {
     const Localization ru;
     Require(
@@ -878,28 +900,6 @@ void TestPostProcessingOriginalMediaReplacement() {
     Require(readText(original) == "stable video", "failed locked replacement should preserve original media content");
 }
 
-void TestPostProcessingSidecarCommitPreservesExistingDestinationOnFailure() {
-    const fs::path root = MakeTempRoot(L"YoutubeDownloaderTests_PostProcessingSidecarCommit");
-    const fs::path existing = root / L"video.vot.ru.mp3";
-    const fs::path staged = root / L"tmp" / L"video.vot.ru.mp3";
-
-    auto writeText = [](const fs::path& path, const std::string& text) {
-        fs::create_directories(path.parent_path());
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out << text;
-    };
-    auto readText = [](const fs::path& path) {
-        std::ifstream in(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    };
-
-    writeText(existing, "previous mp3");
-    writeText(staged, "new mp3");
-
-    HANDLE lockedStaged = CreateFileW(
-        staged.c_str(),
-        GENERIC_READ,
-        0,
 // Set YOUTUBEDOWNLOADER_TEST_OTHER_DRIVE_DIR to a folder on another drive than %TEMP% to run this.
 void TestPostProcessingOriginalMediaReplacementAcrossDrives() {
     wchar_t otherDrive[MAX_PATH] = {};
@@ -942,6 +942,28 @@ void TestPostProcessingOriginalMediaReplacementAcrossDrives() {
     fs::remove_all(otherRoot);
 }
 
+void TestPostProcessingSidecarCommitPreservesExistingDestinationOnFailure() {
+    const fs::path root = MakeTempRoot(L"YoutubeDownloaderTests_PostProcessingSidecarCommit");
+    const fs::path existing = root / L"video.vot.ru.mp3";
+    const fs::path staged = root / L"tmp" / L"video.vot.ru.mp3";
+
+    auto writeText = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+    };
+    auto readText = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+
+    writeText(existing, "previous mp3");
+    writeText(staged, "new mp3");
+
+    HANDLE lockedStaged = CreateFileW(
+        staged.c_str(),
+        GENERIC_READ,
+        0,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
@@ -4609,9 +4631,11 @@ int main(int argc, char** argv) {
     TestToolReadinessDialogContent();
     TestPostProcessingModeDisplayText();
     TestPostProcessingQueueStatusText();
+    TestAffectedFilesPrompts();
     TestAffectedFileOverwriteLists();
     TestPostProcessingAffectedFileApprovalRevalidation();
     TestPostProcessingOriginalMediaReplacement();
+    TestPostProcessingOriginalMediaReplacementAcrossDrives();
     TestPostProcessingSidecarCommitPreservesExistingDestinationOnFailure();
     TestEditContextMenuModel();
     TestPasteReplacesExistingEditText();
@@ -4635,7 +4659,6 @@ int main(int argc, char** argv) {
     TestYtDlpExistingMediaFallbackFindsFileByVideoId();
     TestDownloadQueueDefaultExecutorRecordsMergedOutputFallback();
     TestYtDlpProcessLineParsing();
-    TestPostProcessingOriginalMediaReplacementAcrossDrives();
     TestYtDlpProgressParsing();
     TestGitHubReleaseParsing();
     TestYtDlpUpdateDecision();

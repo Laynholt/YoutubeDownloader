@@ -330,6 +330,8 @@ struct DialogState {
     std::vector<CookieBrowserOption> cookieBrowsers;
     CookieBrowserOption loginBrowser;
     std::wstring* inputResult = nullptr;
+    AffectedFilesPrompt affectedPrompt;
+    std::vector<std::filesystem::path> affectedFiles;
     std::wstring yandexCode;
     std::string yandexCodeVerifier;
     std::wstring originalUiLanguage;
@@ -1471,15 +1473,6 @@ std::wstring WhisperModelButtonText(const WhisperModelInfo& model) {
     return text;
 }
 
-std::wstring BuildAffectedFilesMessage(const std::vector<std::filesystem::path>& affectedFiles) {
-    std::wstring message = L"dialog.the_following_files_will_be_overwritten_or_changed";
-    for (const std::filesystem::path& path : affectedFiles) {
-        message += L"- ";
-        message += path.wstring();
-        message += L"\n";
-    }
-    return message;
-}
 
 void RegisterDialogClasses(HINSTANCE instance);
 LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -1858,7 +1851,8 @@ void LayoutMessageDialog(DialogState* state, int width, int height) {
     HWND cancelButton = GetDlgItem(state->window, IdCancel);
     HWND okButton = GetDlgItem(state->window, IdOk);
     HWND updateButton = GetDlgItem(state->window, IdCheckUpdates);
-    const int okButtonWidth = state->primaryButtonText == L"dialog.open_tools" ? 172 : 112;
+    const int okButtonWidth =
+        state->primaryButtonText == L"dialog.open_tools" || state->type == DialogType::AffectedFiles ? 172 : 112;
     if (updateButton) {
         MoveWindow(updateButton, kDialogPanelInset + kDialogButtonInset, buttonY, 190, kDialogButtonHeight, TRUE);
     }
@@ -2493,6 +2487,127 @@ void DrawMessageDialog(DialogState* state, HDC dc, const RECT& client) {
 
     DeleteObject(titleFont);
     DeleteObject(textFont);
+}
+
+void DrawRoundedPanel(HDC dc, const RECT& rect, Gdiplus::Color fill, Gdiplus::Color border, int radius);
+
+constexpr int kAffectedDialogWidth = 640;
+constexpr int kAffectedPadding = 28;
+constexpr int kAffectedTextLeft = 84;
+constexpr int kAffectedRowHeight = 56;
+constexpr int kAffectedRowGap = 8;
+
+HFONT CreateIconFont(int height) {
+    LOGFONTW font = {};
+    font.lfHeight = height;
+    wcscpy_s(font.lfFaceName, L"Segoe MDL2 Assets");
+    return CreateFontIndirectW(&font);
+}
+
+int AffectedRowsTop(HDC dc, const DialogState* state, int clientWidth) {
+    HFONT textFont = CreateUiFont(-14, FW_NORMAL);
+    HFONT oldFont = reinterpret_cast<HFONT>(SelectObject(dc, textFont));
+    RECT description = {0, 0, clientWidth - kAffectedTextLeft - kAffectedPadding, 0};
+    DrawTextW(dc, Localization::UiText(state->affectedPrompt.description).c_str(), -1, &description,
+        DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+    DeleteObject(textFont);
+    return std::max(kAffectedPadding + 44, kAffectedPadding + 32 + static_cast<int>(description.bottom)) + 18;
+}
+
+int AffectedDialogClientHeight(HDC dc, const DialogState* state) {
+    const int rows = static_cast<int>(state->affectedFiles.size());
+    return AffectedRowsTop(dc, state, kAffectedDialogWidth) + rows * (kAffectedRowHeight + kAffectedRowGap) - kAffectedRowGap +
+        22 + kDialogButtonHeight + kDialogButtonInset + kDialogPanelInset;
+}
+
+void DrawIconGlyph(HDC dc, const RECT& box, wchar_t glyph, COLORREF color, HFONT iconFont) {
+    const wchar_t text[2] = {glyph, 0};
+    RECT rect = box;
+    HFONT oldFont = reinterpret_cast<HFONT>(SelectObject(dc, iconFont));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
+wchar_t AffectedFileGlyph(const std::filesystem::path& path, const std::filesystem::path& changedMedia) {
+    std::wstring extension = path.extension().wstring();
+    std::transform(extension.begin(), extension.end(), extension.begin(), ::towlower);
+    if (path == changedMedia) {
+        return L'\xE714';  // Video
+    }
+    return extension == L".mp3" ? L'\xE8D6' : L'\xE8A5';  // Audio : Page
+}
+
+void DrawAffectedFilesDialog(DialogState* state, HDC dc, const RECT& client) {
+    DrawDialogBackground(dc, client);
+
+    HFONT titleFont = CreateUiFont(-19, FW_SEMIBOLD);
+    HFONT textFont = CreateUiFont(-14, FW_NORMAL);
+    HFONT nameFont = CreateUiFont(-14, FW_SEMIBOLD);
+    HFONT smallFont = CreateUiFont(-12, FW_NORMAL);
+    HFONT headerIconFont = CreateIconFont(-20);
+    HFONT rowIconFont = CreateIconFont(-17);
+
+    const COLORREF infoText = RGB(140, 188, 240);
+    const Gdiplus::Color infoFill(255, 31, 51, 80);
+    const Gdiplus::Color infoBorder(255, 45, 74, 112);
+    const AffectedFilesPrompt& prompt = state->affectedPrompt;
+
+    const RECT headerIcon = {kAffectedPadding, kAffectedPadding, kAffectedPadding + 42, kAffectedPadding + 42};
+    DrawRoundedPanel(dc, headerIcon, infoFill, infoBorder, 10);
+    DrawIconGlyph(dc, headerIcon, prompt.translation ? L'\xE8C1' : L'\xE7F0', infoText, headerIconFont);  // Characters : ClosedCaption
+
+    DrawTextBlock(dc, prompt.title, {kAffectedTextLeft, kAffectedPadding - 2, client.right - kAffectedPadding, kAffectedPadding + 26},
+        kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextBlock(dc, prompt.description, {kAffectedTextLeft, kAffectedPadding + 32, client.right - kAffectedPadding, client.bottom},
+        kMutedTextColor, textFont, DT_LEFT | DT_WORDBREAK);
+
+    int top = AffectedRowsTop(dc, state, client.right);
+    std::filesystem::path previousFolder;
+    for (const std::filesystem::path& file : state->affectedFiles) {
+        const RECT row = {kAffectedPadding, top, client.right - kAffectedPadding, top + kAffectedRowHeight};
+        DrawRoundedPanel(dc, row, Gdiplus::Color(255, 35, 35, 39), Gdiplus::Color(255, 46, 46, 51), 10);
+
+        const RECT icon = {row.left + 11, row.top + 11, row.left + 45, row.top + 45};
+        DrawRoundedPanel(dc, icon, Gdiplus::Color(255, 44, 44, 50), Gdiplus::Color(255, 44, 44, 50), 8);
+        DrawIconGlyph(dc, icon, AffectedFileGlyph(file, prompt.changedMedia), RGB(201, 201, 207), rowIconFont);
+
+        const bool changed = file == prompt.changedMedia;
+        const std::wstring tag = Localization::UiText(changed ? L"dialog.file_will_change" : L"dialog.file_will_be_replaced");
+        RECT tagSize = {0, 0, 0, 0};
+        HFONT oldFont = reinterpret_cast<HFONT>(SelectObject(dc, smallFont));
+        DrawTextW(dc, tag.c_str(), -1, &tagSize, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        const RECT tagRect = {row.right - 12 - tagSize.right - 22, row.top + 16, row.right - 12, row.top + 40};
+        DrawRoundedPanel(
+            dc,
+            tagRect,
+            changed ? infoFill : Gdiplus::Color(255, 56, 37, 41),
+            changed ? infoBorder : Gdiplus::Color(255, 122, 58, 66),
+            12
+        );
+        DrawTextBlock(dc, tag, tagRect, changed ? infoText : RGB(255, 190, 198), smallFont,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        const int textRight = tagRect.left - 14;
+        DrawTextBlock(dc, file.filename().wstring(), {row.left + 58, row.top + 9, textRight, row.top + 29},
+            kTextColor, nameFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        const std::filesystem::path folder = file.parent_path();
+        DrawTextBlock(dc, folder == previousFolder ? L"dialog.same_folder" : folder.wstring(),
+            {row.left + 58, row.top + 29, textRight, row.top + 47},
+            RGB(142, 142, 149), smallFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+        previousFolder = folder;
+        top += kAffectedRowHeight + kAffectedRowGap;
+    }
+
+    DeleteObject(titleFont);
+    DeleteObject(textFont);
+    DeleteObject(nameFont);
+    DeleteObject(smallFont);
+    DeleteObject(headerIconFont);
+    DeleteObject(rowIconFont);
 }
 
 void DrawUtilityStatusLine(
@@ -3207,7 +3322,9 @@ void DrawSettingsDialog(DialogState* state, HDC dc, const RECT& client) {
 }
 
 void CreateMessageControls(DialogState* state) {
-    state->scrollText = CreateScrollText(state->window, state->instance, state->message);
+    if (state->type != DialogType::AffectedFiles) {
+        state->scrollText = CreateScrollText(state->window, state->instance, state->message);
+    }
     if (state->type == DialogType::Confirmation || state->type == DialogType::AffectedFiles) {
         const std::wstring cancelText = state->cancelButtonText.empty() ? L"dialog.later" : state->cancelButtonText;
         const std::wstring primaryText = state->primaryButtonText.empty() ? L"dialog.install" : state->primaryButtonText;
@@ -4126,6 +4243,8 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     DrawProgressDialog(state, dc, client);
                 } else if (state->type == DialogType::Logs) {
                     DrawLogsDialog(state, dc, client);
+                } else if (state->type == DialogType::AffectedFiles) {
+                    DrawAffectedFilesDialog(state, dc, client);
                 } else {
                     DrawMessageDialog(state, dc, client);
                 }
@@ -5905,7 +6024,7 @@ bool ShowToolReadinessDialog(HWND owner, HINSTANCE instance, ToolReadinessIssue 
 bool ShowAffectedFilesOverwriteDialog(
     HWND owner,
     HINSTANCE instance,
-    const std::wstring& title,
+    const AffectedFilesPrompt& prompt,
     const std::vector<std::filesystem::path>& affectedFiles
 ) {
     if (affectedFiles.empty()) {
@@ -5916,14 +6035,19 @@ bool ShowAffectedFilesOverwriteDialog(
     state->type = DialogType::AffectedFiles;
     state->instance = instance;
     state->owner = owner;
-    state->title = title;
-    state->subtitle = L"dialog.confirm_overwrite_before_starting_the_operation";
-    state->message = BuildAffectedFilesMessage(affectedFiles);
-    state->primaryButtonText = L"dialog.overwrite";
+    state->title = prompt.title;
+    state->affectedPrompt = prompt;
+    state->affectedFiles = affectedFiles;
+    state->primaryButtonText = prompt.confirmText;
     state->cancelButtonText = L"dialog.cancel";
     bool confirmed = false;
     state->savedResult = &confirmed;
-    ShowModal(state, 720, 460);
+
+    HDC screen = GetDC(nullptr);
+    RECT frame = {0, 0, kAffectedDialogWidth, AffectedDialogClientHeight(screen, state)};
+    ReleaseDC(nullptr, screen);
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    ShowModal(state, frame.right - frame.left, frame.bottom - frame.top);
     return confirmed;
 }
 

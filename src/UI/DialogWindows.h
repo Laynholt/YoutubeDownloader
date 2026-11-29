@@ -32,7 +32,7 @@ bool ShowToolReadinessDialog(HWND owner, HINSTANCE instance, ToolReadinessIssue 
 bool ShowAffectedFilesOverwriteDialog(
     HWND owner,
     HINSTANCE instance,
-    const std::wstring& title,
+    const AffectedFilesPrompt& prompt,
     const std::vector<std::filesystem::path>& affectedFiles
 );
 bool ShowSettingsDialog(
