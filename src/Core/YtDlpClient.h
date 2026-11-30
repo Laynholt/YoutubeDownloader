@@ -12,6 +12,42 @@
 #include <windows.h>
 class Logger;
 
+enum class AudioTrackKind {
+    Original,
+    Dubbed,
+    AutoDubbed,
+    Descriptive,
+    Other
+};
+
+struct AudioTrackInfo {
+    std::wstring language;   // exact yt-dlp language code: "en-US", "ru", "en-desc"
+    AudioTrackKind kind = AudioTrackKind::Other;
+
+    bool operator==(const AudioTrackInfo&) const = default;
+};
+
+struct AudioTrackChoice {
+    std::wstring language;   // exact yt-dlp language code
+    AudioTrackKind kind = AudioTrackKind::Other;
+    std::wstring title;      // metadata title, e.g. "Русский (дубляж)"
+    // True only when another track on the same video shares the exact same `language` code.
+    bool disambiguateKind = false;
+
+    bool operator==(const AudioTrackChoice&) const = default;
+};
+
+struct PlaylistAudioTrackOption {
+    bool isOriginal = false;
+    std::wstring primaryLanguage;   // lowercased primary subtag; empty when isOriginal
+    AudioTrackKind kind = AudioTrackKind::Other;
+    std::wstring sampleLanguage;    // representative yt-dlp language code for display
+    size_t videoCount = 0;
+    size_t totalVideos = 0;
+
+    bool operator==(const PlaylistAudioTrackOption&) const = default;
+};
+
 struct YtDlpDownloadRequest {
     std::filesystem::path ytDlpExePath;
     std::wstring url;
@@ -25,6 +61,7 @@ struct YtDlpDownloadRequest {
     std::wstring container = L"auto";
     std::wstring sponsorBlockMode = L"off";
     bool ffmpegAvailable = false;
+    std::vector<AudioTrackChoice> audioTracks;
 };
 
 struct YtDlpProgress {
@@ -66,6 +103,7 @@ struct VideoPreview {
     std::wstring webpageUrl;
     bool isPlaylist = false;
     std::vector<VideoPreview> entries;
+    std::vector<AudioTrackInfo> audioTracks;
     std::filesystem::path cachedThumbnailPath;
 };
 
@@ -79,6 +117,7 @@ struct YtDlpClientOptions {
     Logger* logger = nullptr;
 };
 
+YtDlpDownloadRequest RevalidateRequestFfmpeg(YtDlpDownloadRequest request, Logger* logger = nullptr);
 std::vector<std::wstring> BuildDownloadArguments(const YtDlpDownloadRequest& request, Logger* logger = nullptr,
     const std::filesystem::path& mergeProgressFile = {}, const std::filesystem::path& managedCookies = {});
 std::vector<std::wstring> BuildMetadataArguments(
@@ -109,6 +148,44 @@ YtDlpProcessLine ParseYtDlpProcessLine(const std::wstring& line);
 VideoPreview ParseVideoPreviewJson(const std::string& jsonText);
 VideoPreview ParseYouTubeOEmbedJson(const std::string& jsonText, const std::wstring& url);
 bool IsUsableThumbnail(const std::filesystem::path& path);
+
+std::wstring AudioTrackKindToConfigValue(AudioTrackKind kind);
+AudioTrackKind AudioTrackKindFromConfigValue(const std::wstring& value);
+std::wstring PrimaryLanguageSubtag(const std::wstring& language);
+std::wstring Iso639_2LanguageCode(const std::wstring& language);
+std::wstring NativeLanguageDisplayName(const std::wstring& language);
+std::wstring AudioTrackKindDisplayKey(AudioTrackKind kind);
+std::wstring FormatAudioTrackMetadataTitle(const AudioTrackInfo& track);
+std::vector<AudioTrackInfo> SortAudioTracksForDisplay(
+    const std::vector<AudioTrackInfo>& tracks,
+    const std::wstring& myLanguage
+);
+std::vector<AudioTrackChoice> ResolveAutomaticDubAudioTracks(
+    const VideoPreview& preview,
+    const std::wstring& myLanguage
+);
+std::vector<bool> DefaultSingleVideoTrackSelection(
+    const std::vector<AudioTrackInfo>& sortedTracks,
+    const std::wstring& myLanguage,
+    bool audioOnly
+);
+std::vector<AudioTrackChoice> BuildSingleVideoAudioTrackChoices(
+    const std::vector<AudioTrackInfo>& sortedTracks,
+    const std::vector<bool>& selected
+);
+std::vector<PlaylistAudioTrackOption> BuildPlaylistAudioTrackOptions(
+    const std::vector<VideoPreview>& entries,
+    const std::wstring& myLanguage
+);
+std::vector<bool> DefaultPlaylistTrackSelection(
+    const std::vector<PlaylistAudioTrackOption>& options,
+    const std::wstring& myLanguage
+);
+std::vector<AudioTrackChoice> ResolvePlaylistEntryAudioTracks(
+    const VideoPreview& entry,
+    const std::vector<PlaylistAudioTrackOption>& options,
+    const std::vector<bool>& selected
+);
 
 class YtDlpClient {
 public:

@@ -17,6 +17,22 @@
 struct ReleaseAssetInfo;
 class Logger;
 
+struct AudioTrackPickerItem {
+    std::wstring label;
+    std::wstring tag;
+    std::wstring countBadge;
+    bool checked = false;
+};
+
+struct AudioTrackPickerSpec {
+    std::wstring windowTitle;
+    std::wstring headerTitle;
+    std::wstring subtitle;
+    std::wstring footerNote;
+    bool radioMode = false;
+    std::vector<AudioTrackPickerItem> items;
+};
+
 enum class SettingsInitialSection {
     Downloads,
     Transcription,
@@ -34,6 +50,12 @@ bool ShowAffectedFilesOverwriteDialog(
     HINSTANCE instance,
     const AffectedFilesPrompt& prompt,
     const std::vector<std::filesystem::path>& affectedFiles
+);
+bool ShowAudioTracksDialog(
+    HWND owner,
+    HINSTANCE instance,
+    const AudioTrackPickerSpec& spec,
+    std::vector<bool>& selected
 );
 bool ShowSettingsDialog(
     HWND owner,

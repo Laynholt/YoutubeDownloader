@@ -100,6 +100,7 @@ enum class DialogType {
     Error,
     Confirmation,
     AffectedFiles,
+    AudioTracks,
     Settings,
     About,
     Logs,
@@ -201,6 +202,9 @@ enum DialogCommand {
     IdLogFilterErrors = 172,
     IdToolPath = 173,
     IdWhisperModelPath = 174,
+    IdYoutubeAudioOriginal = 175,
+    IdYoutubeAudioDub = 176,
+    IdYoutubeAudioAsk = 177,
     IdWhisperModelBase = 300,
     IdVotCandidateBase = 500
 };
@@ -331,6 +335,14 @@ struct DialogState {
     bool settingsScrollbarDragging = false;
     int settingsScrollbarDragStartY = 0;
     int settingsScrollbarDragStartScrollY = 0;
+    AudioTrackPickerSpec audioTracksSpec;
+    std::vector<bool>* audioTracksSelection = nullptr;
+    int audioTracksScrollY = 0;
+    int audioTracksHoverRow = -2;  // -2 = none, -1 = "All", >=0 = item index
+    bool audioTracksScrollbarDragging = false;
+    int audioTracksScrollbarDragStartY = 0;
+    int audioTracksScrollbarDragStartScrollY = 0;
+    bool audioTracksTrackingMouse = false;
     bool ytDlpDetailsExpanded = false;
     bool ffmpegDetailsExpanded = false;
     bool whisperDetailsExpanded = false;
@@ -434,11 +446,16 @@ RECT SettingsContentRect(const DialogState* state, int width, int height) {
     };
 }
 
+bool IsSettingsSectionScrollable(SettingsSection section) {
+    return section == SettingsSection::Downloads ||
+        section == SettingsSection::Translation ||
+        section == SettingsSection::Tools;
+}
+
 RECT SettingsCardsViewportRect(const DialogState* state, int width, int height) {
     RECT content = SettingsContentRect(state, width, height);
     content.top += kSettingsContentTop;
-    if (state && (state->settingsSection == SettingsSection::Downloads ||
-                  state->settingsSection == SettingsSection::Tools)) {
+    if (state && IsSettingsSectionScrollable(state->settingsSection)) {
         content.right -= kSettingsScrollbarGutter;
     }
     return content;
@@ -450,7 +467,8 @@ int SettingsBottomButtonY(int height) {
 }
 
 RECT SettingsStackCardRect(const DialogState* state, int width, int height, int index, int cardHeight) {
-    if (state && state->settingsSection == SettingsSection::Downloads) {
+    if (state && (state->settingsSection == SettingsSection::Downloads ||
+                  state->settingsSection == SettingsSection::Translation)) {
         const RECT viewport = SettingsCardsViewportRect(state, width, height);
         const int top = viewport.top - state->settingsScrollY + index * (cardHeight + kSettingsCardGap);
         return {viewport.left, top, viewport.right, top + cardHeight};
@@ -497,8 +515,12 @@ RECT SettingsTranslationWorkflowCardRect(const DialogState* state, int width, in
     return SettingsStackCardRect(state, width, height, 0, kSettingsBehaviorCardHeight);
 }
 
-RECT SettingsTranslationLivelyCardRect(const DialogState* state, int width, int height) {
+RECT SettingsTranslationYoutubeAudioCardRect(const DialogState* state, int width, int height) {
     return SettingsCardBelow(SettingsTranslationWorkflowCardRect(state, width, height), kSettingsChoiceCardHeight);
+}
+
+RECT SettingsTranslationLivelyCardRect(const DialogState* state, int width, int height) {
+    return SettingsCardBelow(SettingsTranslationYoutubeAudioCardRect(state, width, height), kSettingsChoiceCardHeight);
 }
 
 RECT SettingsTranslationToolsCardRect(const DialogState* state, int width, int height) {
@@ -553,15 +575,41 @@ int SettingsToolsContentHeight(const DialogState* state) {
     return height;
 }
 
+bool ShowTranslationToolsCard(const DialogState* state);
+
+int SettingsTranslationContentHeight(const DialogState* state) {
+    int height = kSettingsBehaviorCardHeight +
+        kSettingsCardGap +
+        kSettingsChoiceCardHeight +
+        kSettingsCardGap +
+        kSettingsChoiceCardHeight;
+    if (ShowTranslationToolsCard(state)) {
+        height += kSettingsCardGap + 92;
+    }
+    return height;
+}
+
+int SettingsSectionContentHeight(const DialogState* state) {
+    if (!state) {
+        return 0;
+    }
+    if (state->settingsSection == SettingsSection::Downloads) {
+        return SettingsDownloadsContentHeight();
+    }
+    if (state->settingsSection == SettingsSection::Translation) {
+        return SettingsTranslationContentHeight(state);
+    }
+    if (state->settingsSection == SettingsSection::Tools) {
+        return SettingsToolsContentHeight(state);
+    }
+    return 0;
+}
+
 int SettingsMaxScroll(const DialogState* state, int width, int height) {
     if (!state) {
         return 0;
     }
-    const int contentHeight = state->settingsSection == SettingsSection::Downloads
-        ? SettingsDownloadsContentHeight()
-        : state->settingsSection == SettingsSection::Tools
-            ? SettingsToolsContentHeight(state)
-            : 0;
+    const int contentHeight = SettingsSectionContentHeight(state);
     const RECT viewport = SettingsCardsViewportRect(state, width, height);
     return std::max(0, contentHeight - static_cast<int>(viewport.bottom - viewport.top));
 }
@@ -572,11 +620,7 @@ bool ClampSettingsScroll(DialogState* state, int width, int height) {
     }
     const int previous = state->settingsScrollY;
     const RECT viewport = SettingsCardsViewportRect(state, width, height);
-    const int contentHeight = state->settingsSection == SettingsSection::Downloads
-        ? SettingsDownloadsContentHeight()
-        : state->settingsSection == SettingsSection::Tools
-            ? SettingsToolsContentHeight(state)
-            : 0;
+    const int contentHeight = SettingsSectionContentHeight(state);
     state->settingsScrollY = ClampSettingsScrollOffset(
         state->settingsScrollY,
         contentHeight,
@@ -596,9 +640,7 @@ RECT SettingsScrollbarRect(const DialogState* state, int width, int height) {
 
 RECT SettingsScrollbarThumb(const DialogState* state, int width, int height) {
     const RECT scrollbar = SettingsScrollbarRect(state, width, height);
-    const int contentHeight = state && state->settingsSection == SettingsSection::Downloads
-        ? SettingsDownloadsContentHeight()
-        : SettingsToolsContentHeight(state);
+    const int contentHeight = SettingsSectionContentHeight(state);
     RECT thumb = GetScrollbarThumb(scrollbar, contentHeight, state ? state->settingsScrollY : 0);
     const int trackTop = scrollbar.top + 6;
     const int trackBottom = scrollbar.bottom - 6;
@@ -1637,6 +1679,9 @@ void RefreshSettingsButtons(DialogState* state) {
     SetDarkButtonState(state->window, IdVoiceModeOff, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Off, VoiceOverFfmpegModeDisplayText(VoiceOverFfmpegMode::Off));
     SetDarkButtonState(state->window, IdVoiceModeTrack, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::AudioTrack, VoiceOverFfmpegModeDisplayText(VoiceOverFfmpegMode::AudioTrack));
     SetDarkButtonState(state->window, IdVoiceModeMix, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Mix, VoiceOverFfmpegModeDisplayText(VoiceOverFfmpegMode::Mix));
+    SetDarkButtonState(state->window, IdYoutubeAudioOriginal, state->workingConfig.youtubeAudioMode == YoutubeAudioMode::Original, L"dialog.youtube_audio_original");
+    SetDarkButtonState(state->window, IdYoutubeAudioDub, state->workingConfig.youtubeAudioMode == YoutubeAudioMode::Dub, L"dialog.youtube_audio_dub");
+    SetDarkButtonState(state->window, IdYoutubeAudioAsk, state->workingConfig.youtubeAudioMode == YoutubeAudioMode::Ask, L"dialog.youtube_audio_ask");
     SetDarkButtonState(state->window, IdSubtitleModeOff, state->workingConfig.subtitleFfmpegMode == SubtitleFfmpegMode::Off, SubtitleFfmpegModeDisplayText(SubtitleFfmpegMode::Off));
     SetDarkButtonState(state->window, IdSubtitleModeTrack, state->workingConfig.subtitleFfmpegMode == SubtitleFfmpegMode::SubtitleTrack, SubtitleFfmpegModeDisplayText(SubtitleFfmpegMode::SubtitleTrack));
     SetDarkButtonState(state->window, IdSubtitleModeBurn, state->workingConfig.subtitleFfmpegMode == SubtitleFfmpegMode::BurnIn, SubtitleFfmpegModeDisplayText(SubtitleFfmpegMode::BurnIn));
@@ -1663,10 +1708,14 @@ void RefreshSettingsButtons(DialogState* state) {
     SetDarkButtonEnabled(state->window, IdSubtitleModeOff, selectedTranscriptionReady);
     SetDarkButtonEnabled(state->window, IdSubtitleModeTrack, selectedTranscriptionReady && ffmpegReady);
     SetDarkButtonEnabled(state->window, IdSubtitleModeBurn, selectedTranscriptionReady && ffmpegReady);
-    SetDarkButtonEnabled(state->window, IdVoiceLanguageEdit, votReady);
+    // Language selector is also used for YouTube dubbing, so it stays enabled even without VOT.
+    SetDarkButtonEnabled(state->window, IdVoiceLanguageEdit, true);
     SetDarkButtonEnabled(state->window, IdVoiceModeOff, votReady);
     SetDarkButtonEnabled(state->window, IdVoiceModeTrack, votReady && ffmpegReady);
     SetDarkButtonEnabled(state->window, IdVoiceModeMix, votReady && ffmpegReady);
+    SetDarkButtonEnabled(state->window, IdYoutubeAudioOriginal, true);
+    SetDarkButtonEnabled(state->window, IdYoutubeAudioDub, ffmpegReady);
+    SetDarkButtonEnabled(state->window, IdYoutubeAudioAsk, ffmpegReady);
     SetDarkButtonEnabled(state->window, IdVoiceVolumeMinus, votReady && ffmpegReady && state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Mix);
     SetDarkButtonEnabled(state->window, IdVoiceVolumePlus, votReady && ffmpegReady && state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Mix);
     SetDarkButtonState(
@@ -2214,6 +2263,64 @@ void LayoutSettingsScrollableControls(DialogState* state, int width, int height)
         IdFfmpeg, IdChooseWhisperFolder, IdChooseVotFolder,
         IdYtDlpDetails, IdFfmpegDetails, IdWhisperDetails, IdVotDetails, IdDenoDetails, IdDenoSetup
     }, state->settingsSection == SettingsSection::Tools, viewport);
+
+    // Translation section cards also scroll when the window is short.
+    const RECT voiceCard = SettingsTranslationWorkflowCardRect(state, width, height);
+    const int translationModeTop = voiceCard.top + kSettingsCardControlTop;
+    if (HWND voiceLanguage = GetDlgItem(state->window, IdVoiceLanguageEdit)) {
+        MoveWindow(voiceLanguage, voiceCard.left + kSettingsCardPadding, translationModeTop, 150, 34, FALSE);
+    }
+    const int voiceSwitchLeft = voiceCard.left + kSettingsCardPadding + 166;
+    const std::array<int, 3> voiceModeIds = {IdVoiceModeOff, IdVoiceModeTrack, IdVoiceModeMix};
+    for (size_t i = 0; i < voiceModeIds.size(); ++i) {
+        if (HWND button = GetDlgItem(state->window, voiceModeIds[i])) {
+            MoveWindow(button, voiceSwitchLeft + static_cast<int>(i) * 150, translationModeTop, 150, 34, FALSE);
+        }
+    }
+    const int voiceVolumeTop = voiceCard.top + 108;
+    if (HWND voiceVolumeMinus = GetDlgItem(state->window, IdVoiceVolumeMinus)) {
+        MoveWindow(voiceVolumeMinus, voiceCard.left + kSettingsCardPadding, voiceVolumeTop, 46, 34, FALSE);
+    }
+    if (HWND voiceVolumePlus = GetDlgItem(state->window, IdVoiceVolumePlus)) {
+        MoveWindow(voiceVolumePlus, voiceCard.left + kSettingsCardPadding + 118, voiceVolumeTop, 46, 34, FALSE);
+    }
+    const RECT ytAudioCard = SettingsTranslationYoutubeAudioCardRect(state, width, height);
+    const std::array<int, 3> ytAudioIds = {IdYoutubeAudioOriginal, IdYoutubeAudioDub, IdYoutubeAudioAsk};
+    for (size_t i = 0; i < ytAudioIds.size(); ++i) {
+        if (HWND button = GetDlgItem(state->window, ytAudioIds[i])) {
+            MoveWindow(
+                button,
+                ytAudioCard.left + kSettingsCardPadding + 166 + static_cast<int>(i) * 150,
+                ytAudioCard.top + kSettingsCardControlTop,
+                150,
+                34,
+                FALSE
+            );
+        }
+    }
+    const RECT livelyCard = SettingsTranslationLivelyCardRect(state, width, height);
+    if (HWND signOut = GetDlgItem(state->window, IdYandexSignOut)) {
+        MoveWindow(signOut, livelyCard.left + kSettingsCardPadding, livelyCard.top + kSettingsCardControlTop, 200, 34, FALSE);
+    }
+    if (HWND lively = GetDlgItem(state->window, IdLivelyVoice)) {
+        // Ends on the same line as the voice-mode and YouTube audio switches above.
+        const int switchRight = voiceSwitchLeft + 3 * 150;
+        MoveWindow(lively, switchRight - 200, livelyCard.top + kSettingsCardControlTop, 200, 34, FALSE);
+    }
+    const RECT translationToolsCard = SettingsTranslationToolsCardRect(state, width, height);
+    if (HWND translationTools = GetDlgItem(state->window, IdTranslationOpenTools);
+        translationTools && ShowTranslationToolsCard(state)) {
+        MoveWindow(translationTools, translationToolsCard.right - kSettingsCardPadding - 172, translationToolsCard.top + 28, 172, 34, FALSE);
+    }
+    const bool inTranslation = state->settingsSection == SettingsSection::Translation;
+    SetSettingsControlsVisibleInViewport(state->window, {
+        IdVoiceLanguageEdit, IdVoiceModeOff, IdVoiceModeTrack, IdVoiceModeMix,
+        IdVoiceVolumeMinus, IdVoiceVolumePlus,
+        IdYoutubeAudioOriginal, IdYoutubeAudioDub, IdYoutubeAudioAsk,
+        IdLivelyVoice
+    }, inTranslation, viewport);
+    SetSettingsControlsVisibleInViewport(state->window, {IdYandexSignOut}, inTranslation && IsYandexSignedIn(state), viewport);
+    SetSettingsControlsVisibleInViewport(state->window, {IdTranslationOpenTools}, inTranslation && ShowTranslationToolsCard(state), viewport);
 }
 
 constexpr int kSegmentWidth = 150;
@@ -2245,6 +2352,7 @@ std::vector<SettingsSegmentGroup> SettingsSegmentGroups(const DialogState* state
     const RECT engine = SettingsTranscriptionEngineCardRect(state, width, height);
     const RECT subtitles = SettingsTranscriptionSubtitleCardRect(state, width, height);
     const RECT voice = SettingsTranslationWorkflowCardRect(state, width, height);
+    const RECT ytAudio = SettingsTranslationYoutubeAudioCardRect(state, width, height);
     return {
         group(SettingsSection::Transcription, engine.left + kSettingsCardPadding, engine.top + kSettingsCardControlTop,
             {IdTranscriptionWhisper, IdTranscriptionVot}),
@@ -2253,6 +2361,8 @@ std::vector<SettingsSegmentGroup> SettingsSegmentGroups(const DialogState* state
         // Right of the 150 px language list.
         group(SettingsSection::Translation, voice.left + kSettingsCardPadding + 166, voice.top + kSettingsCardControlTop,
             {IdVoiceModeOff, IdVoiceModeTrack, IdVoiceModeMix}),
+        group(SettingsSection::Translation, ytAudio.left + kSettingsCardPadding + 166, ytAudio.top + kSettingsCardControlTop,
+            {IdYoutubeAudioOriginal, IdYoutubeAudioDub, IdYoutubeAudioAsk}),
     };
 }
 
@@ -2304,11 +2414,7 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
     HWND autoUpdate = GetDlgItem(state->window, IdAutoUpdate);
     HWND uiLanguage = GetDlgItem(state->window, IdUiLanguage);
     HWND votSubtitleLanguage = GetDlgItem(state->window, IdVotSubtitleLanguageEdit);
-    HWND voiceLanguage = GetDlgItem(state->window, IdVoiceLanguageEdit);
-    HWND voiceVolumeMinus = GetDlgItem(state->window, IdVoiceVolumeMinus);
-    HWND voiceVolumePlus = GetDlgItem(state->window, IdVoiceVolumePlus);
     HWND transcriptionTools = GetDlgItem(state->window, IdTranscriptionOpenTools);
-    HWND translationTools = GetDlgItem(state->window, IdTranslationOpenTools);
     HWND cancel = GetDlgItem(state->window, IdCancel);
     HWND ok = GetDlgItem(state->window, IdOk);
 
@@ -2337,32 +2443,6 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
     card = SettingsTranscriptionToolsCardRect(state, width, height);
     if (transcriptionTools && ShowTranscriptionToolsCard(state)) {
         MoveWindow(transcriptionTools, card.right - kSettingsCardPadding - 172, card.top + 28, 172, 34, FALSE);
-    }
-
-    card = SettingsTranslationWorkflowCardRect(state, width, height);
-    const int translationModeTop = card.top + kSettingsCardControlTop;
-    if (voiceLanguage) {
-        MoveWindow(voiceLanguage, card.left + kSettingsCardPadding, translationModeTop, 150, 34, FALSE);
-    }
-    const int voiceVolumeTop = card.top + 108;
-    if (voiceVolumeMinus) {
-        MoveWindow(voiceVolumeMinus, card.left + kSettingsCardPadding, voiceVolumeTop, 46, 34, FALSE);
-    }
-    if (voiceVolumePlus) {
-        MoveWindow(voiceVolumePlus, card.left + kSettingsCardPadding + 118, voiceVolumeTop, 46, 34, FALSE);
-    }
-    card = SettingsTranslationLivelyCardRect(state, width, height);
-    if (HWND signOut = GetDlgItem(state->window, IdYandexSignOut)) {
-        MoveWindow(signOut, card.left + kSettingsCardPadding, card.top + kSettingsCardControlTop, 200, 34, FALSE);
-    }
-    if (HWND lively = GetDlgItem(state->window, IdLivelyVoice)) {
-        // Ends on the same line as the voice-mode switch above.
-        const int right = SettingsSegmentGroups(state, width, height).back().track.right;
-        MoveWindow(lively, right - 200, card.top + kSettingsCardControlTop, 200, 34, FALSE);
-    }
-    card = SettingsTranslationToolsCardRect(state, width, height);
-    if (translationTools && ShowTranslationToolsCard(state)) {
-        MoveWindow(translationTools, card.right - kSettingsCardPadding - 172, card.top + 28, 172, 34, FALSE);
     }
 
     card = SettingsStackCardRect(state, width, height, 0, kSettingsAboutCardHeight);
@@ -2398,20 +2478,6 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
         {IdTranscriptionOpenTools},
         state->settingsSection == SettingsSection::Transcription && ShowTranscriptionToolsCard(state)
     );
-    SetControlsVisible(state->window, {
-        IdVoiceLanguageEdit, IdVoiceModeOff, IdVoiceModeTrack, IdVoiceModeMix,
-        IdVoiceVolumeMinus, IdVoiceVolumePlus, IdLivelyVoice
-    }, state->settingsSection == SettingsSection::Translation);
-    SetControlsVisible(
-        state->window,
-        {IdYandexSignOut},
-        state->settingsSection == SettingsSection::Translation && IsYandexSignedIn(state)
-    );
-    SetControlsVisible(
-        state->window,
-        {IdTranslationOpenTools},
-        state->settingsSection == SettingsSection::Translation && ShowTranslationToolsCard(state)
-    );
     SetControlsVisible(state->window, {IdCheckUpdates}, state->settingsSection == SettingsSection::About);
 }
 
@@ -2423,6 +2489,21 @@ void LayoutDialog(DialogState* state, int width, int height) {
     case DialogType::AffectedFiles:
     case DialogType::About:
         LayoutMessageDialog(state, width, height);
+        break;
+    case DialogType::AudioTracks:
+        {
+            const int panelRight = width - kDialogPanelInset;
+            const int panelBottom = height - kDialogPanelInset;
+            const int buttonY = panelBottom - kDialogButtonInset - kDialogButtonHeight;
+            constexpr int cancelWidth = 114;
+            constexpr int okWidth = 122;
+            if (HWND ok = GetDlgItem(state->window, IdOk)) {
+                MoveWindow(ok, panelRight - kDialogButtonInset - okWidth, buttonY, okWidth, kDialogButtonHeight, TRUE);
+            }
+            if (HWND cancel = GetDlgItem(state->window, IdCancel)) {
+                MoveWindow(cancel, panelRight - kDialogButtonInset - okWidth - kDialogButtonGap - cancelWidth, buttonY, cancelWidth, kDialogButtonHeight, TRUE);
+            }
+        }
         break;
     case DialogType::Logs:
         LayoutLogsDialog(state, width, height);
@@ -2672,6 +2753,368 @@ void DrawAffectedFilesDialog(DialogState* state, HDC dc, const RECT& client) {
     DeleteObject(smallFont);
     DeleteObject(headerIconFont);
     DeleteObject(rowIconFont);
+}
+
+constexpr int kAudioTracksPadding = 28;
+constexpr int kAudioTracksCardTop = 86;
+constexpr int kAudioTracksRowHeight = 36;
+constexpr int kAudioTracksRowStride = 38;
+constexpr int kAudioTracksMaxListHeight = 250;
+constexpr int kAudioTracksScrollbarWidth = 14;
+
+int AudioTracksContentHeight(const DialogState* state) {
+    if (!state || state->audioTracksSpec.items.empty()) {
+        return 0;
+    }
+    return static_cast<int>(state->audioTracksSpec.items.size()) * kAudioTracksRowStride - 2;
+}
+
+int AudioTracksVisibleListHeight(const DialogState* state) {
+    return std::min(AudioTracksContentHeight(state), kAudioTracksMaxListHeight);
+}
+
+int AudioTracksDialogClientHeight(const DialogState* state) {
+    const bool hasAllRow = state && !state->audioTracksSpec.radioMode;
+    const int listTopOffset = hasAllRow ? 56 : 8;
+    const int cardBottom = kAudioTracksCardTop + listTopOffset + AudioTracksVisibleListHeight(state) + 8;
+    return cardBottom + 18 + kDialogButtonHeight + kDialogButtonInset + kDialogPanelInset;
+}
+
+RECT AudioTracksCardRect(const DialogState* state, int width) {
+    const bool hasAllRow = state && !state->audioTracksSpec.radioMode;
+    const int listTopOffset = hasAllRow ? 56 : 8;
+    const int cardBottom = kAudioTracksCardTop + listTopOffset + AudioTracksVisibleListHeight(state) + 8;
+    return {kAudioTracksPadding, kAudioTracksCardTop, width - kAudioTracksPadding, cardBottom};
+}
+
+RECT AudioTracksAllRowRect(const DialogState* state, int width) {
+    if (!state || state->audioTracksSpec.radioMode) {
+        return {};
+    }
+    const RECT card = AudioTracksCardRect(state, width);
+    return {card.left + 8, card.top + 8, card.right - 8, card.top + 8 + kAudioTracksRowHeight};
+}
+
+RECT AudioTracksListViewportRect(const DialogState* state, int width) {
+    const RECT card = AudioTracksCardRect(state, width);
+    const bool hasAllRow = state && !state->audioTracksSpec.radioMode;
+    const int top = card.top + (hasAllRow ? 56 : 8);
+    const bool hasScrollbar = AudioTracksContentHeight(state) > kAudioTracksMaxListHeight;
+    return {card.left + 8, top, card.right - 8 - (hasScrollbar ? kAudioTracksScrollbarWidth : 0), card.bottom - 8};
+}
+
+int AudioTracksMaxScroll(const DialogState* state) {
+    return std::max(0, AudioTracksContentHeight(state) - AudioTracksVisibleListHeight(state));
+}
+
+RECT AudioTracksScrollbarRect(const DialogState* state, int width) {
+    const RECT card = AudioTracksCardRect(state, width);
+    const RECT viewport = AudioTracksListViewportRect(state, width);
+    return {viewport.right + 2, viewport.top, card.right - 4, viewport.bottom};
+}
+
+RECT AudioTracksScrollbarThumb(const DialogState* state, int width) {
+    const RECT scrollbar = AudioTracksScrollbarRect(state, width);
+    const int contentHeight = AudioTracksContentHeight(state);
+    RECT thumb = GetScrollbarThumb(scrollbar, contentHeight, state ? state->audioTracksScrollY : 0);
+    const int trackTop = scrollbar.top + 2;
+    const int trackBottom = scrollbar.bottom - 2;
+    const int thumbHeight = thumb.bottom - thumb.top;
+    const int maxScroll = AudioTracksMaxScroll(state);
+    const int travel = std::max(0, trackBottom - trackTop - thumbHeight);
+    thumb.top = trackTop + ((state ? state->audioTracksScrollY : 0) * travel) / std::max(1, maxScroll);
+    thumb.bottom = thumb.top + thumbHeight;
+    thumb.left = scrollbar.left + 3;
+    thumb.right = scrollbar.left + 9;
+    return thumb;
+}
+
+size_t CountSelectedAudioTracks(const DialogState* state) {
+    if (!state) {
+        return 0;
+    }
+    size_t count = 0;
+    for (const AudioTrackPickerItem& item : state->audioTracksSpec.items) {
+        if (item.checked) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void UpdateAudioTracksOkEnabled(DialogState* state) {
+    if (!state || !state->window) {
+        return;
+    }
+    SetDarkButtonEnabled(state->window, IdOk, CountSelectedAudioTracks(state) > 0);
+}
+
+int HitTestAudioTracksRow(const DialogState* state, int width, POINT pt) {
+    if (!state) {
+        return -2;
+    }
+    if (!state->audioTracksSpec.radioMode) {
+        const RECT allRow = AudioTracksAllRowRect(state, width);
+        if (PtInRect(&allRow, pt)) {
+            return -1;
+        }
+    }
+    const RECT viewport = AudioTracksListViewportRect(state, width);
+    if (!PtInRect(&viewport, pt)) {
+        return -2;
+    }
+    const int relY = pt.y - viewport.top + state->audioTracksScrollY;
+    if (relY < 0) {
+        return -2;
+    }
+    const int index = relY / kAudioTracksRowStride;
+    const int offsetInRow = relY % kAudioTracksRowStride;
+    if (index >= 0 && index < static_cast<int>(state->audioTracksSpec.items.size()) &&
+        offsetInRow < kAudioTracksRowHeight) {
+        return index;
+    }
+    return -2;
+}
+
+void DrawAudioTrackCheckbox(HDC dc, const RECT& box, bool checked) {
+    const Gdiplus::Color accent(255, 232, 72, 85);
+    DrawRoundedPanel(
+        dc,
+        box,
+        checked ? accent : Gdiplus::Color(255, 28, 28, 31),
+        checked ? accent : Gdiplus::Color(255, 92, 92, 100),
+        5
+    );
+    if (!checked) {
+        return;
+    }
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    Gdiplus::Pen pen(Gdiplus::Color(255, 255, 255, 255), 2.0f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    const Gdiplus::PointF points[3] = {
+        {static_cast<Gdiplus::REAL>(box.left + 4), static_cast<Gdiplus::REAL>(box.top + 9)},
+        {static_cast<Gdiplus::REAL>(box.left + 7.5f), static_cast<Gdiplus::REAL>(box.top + 12.5f)},
+        {static_cast<Gdiplus::REAL>(box.left + 14), static_cast<Gdiplus::REAL>(box.top + 5.5f)}
+    };
+    graphics.DrawLines(&pen, points, 3);
+}
+
+void DrawAudioTrackRadio(HDC dc, const RECT& box, bool checked) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    const Gdiplus::RectF outer(
+        static_cast<Gdiplus::REAL>(box.left) + 0.5f,
+        static_cast<Gdiplus::REAL>(box.top) + 0.5f,
+        static_cast<Gdiplus::REAL>(box.right - box.left) - 1.0f,
+        static_cast<Gdiplus::REAL>(box.bottom - box.top) - 1.0f
+    );
+    Gdiplus::SolidBrush fill(Gdiplus::Color(255, 28, 28, 31));
+    Gdiplus::Pen border(
+        checked ? Gdiplus::Color(255, 232, 72, 85) : Gdiplus::Color(255, 92, 92, 100),
+        1.5f
+    );
+    graphics.FillEllipse(&fill, outer);
+    graphics.DrawEllipse(&border, outer);
+    if (checked) {
+        Gdiplus::SolidBrush dot(Gdiplus::Color(255, 232, 72, 85));
+        graphics.FillEllipse(
+            &dot,
+            static_cast<Gdiplus::REAL>(box.left + 5),
+            static_cast<Gdiplus::REAL>(box.top + 5),
+            8.0f,
+            8.0f
+        );
+    }
+}
+
+void DrawAudioTracksDialog(DialogState* state, HDC dc, const RECT& client) {
+    DrawDialogBackground(dc, client);
+
+    HFONT titleFont = CreateUiFont(-18, FW_SEMIBOLD);
+    HFONT textFont = CreateUiFont(-14, FW_NORMAL);
+    HFONT mediumFont = CreateUiFont(-14, FW_SEMIBOLD);
+    HFONT smallFont = CreateUiFont(-12, FW_NORMAL);
+    HFONT headerIconFont = CreateIconFont(-20);
+
+    const COLORREF infoText = RGB(140, 188, 240);
+    const Gdiplus::Color infoFill(255, 31, 51, 80);
+    const Gdiplus::Color infoBorder(255, 45, 74, 112);
+
+    const RECT headerIcon = {kAudioTracksPadding, kAudioTracksPadding, kAudioTracksPadding + 42, kAudioTracksPadding + 42};
+    DrawRoundedPanel(dc, headerIcon, infoFill, infoBorder, 10);
+    DrawIconGlyph(dc, headerIcon, L'\xE8D6', infoText, headerIconFont);
+
+    const int textLeft = kAudioTracksPadding + 56;
+    DrawTextBlock(
+        dc,
+        state->audioTracksSpec.headerTitle,
+        {textLeft, kAudioTracksPadding - 2, client.right - kAudioTracksPadding, kAudioTracksPadding + 24},
+        kTextColor,
+        titleFont,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+    );
+    DrawTextBlock(
+        dc,
+        state->audioTracksSpec.subtitle,
+        {textLeft, kAudioTracksPadding + 25, client.right - kAudioTracksPadding, kAudioTracksPadding + 45},
+        kMutedTextColor,
+        smallFont,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+    );
+
+    const RECT card = AudioTracksCardRect(state, client.right);
+    DrawRoundedPanel(dc, card, Gdiplus::Color(255, 35, 35, 38), Gdiplus::Color(255, 48, 48, 52), 8);
+
+    const size_t totalCount = state->audioTracksSpec.items.size();
+    const size_t selectedCount = CountSelectedAudioTracks(state);
+
+    if (!state->audioTracksSpec.radioMode) {
+        const RECT allRow = AudioTracksAllRowRect(state, client.right);
+        if (state->audioTracksHoverRow == -1) {
+            DrawRoundedPanel(dc, allRow, Gdiplus::Color(255, 44, 44, 50), Gdiplus::Color(255, 44, 44, 50), 7);
+        }
+        const RECT allBox = {allRow.left + 12, allRow.top + 9, allRow.left + 30, allRow.top + 27};
+        DrawAudioTrackCheckbox(dc, allBox, totalCount > 0 && selectedCount == totalCount);
+        DrawTextBlock(
+            dc,
+            L"dialog.audio_tracks_all",
+            {allRow.left + 42, allRow.top, allRow.right - 90, allRow.bottom},
+            kTextColor,
+            mediumFont,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE
+        );
+        const std::wstring countSummary =
+            std::to_wstring(selectedCount) + Localization::UiText(L"dialog.audio_tracks_count_of") + std::to_wstring(totalCount);
+        DrawTextBlock(
+            dc,
+            countSummary,
+            {allRow.right - 90, allRow.top, allRow.right - 12, allRow.bottom},
+            kMutedTextColor,
+            smallFont,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE
+        );
+
+        Gdiplus::Graphics graphics(dc);
+        Gdiplus::Pen dividerPen(Gdiplus::Color(255, 52, 52, 58), 1.0f);
+        const int dividerY = card.top + 50;
+        graphics.DrawLine(&dividerPen, card.left + 16, dividerY, card.right - 16, dividerY);
+    }
+
+    const RECT viewport = AudioTracksListViewportRect(state, client.right);
+    const int clipState = SaveDC(dc);
+    IntersectClipRect(dc, viewport.left, viewport.top, viewport.right, viewport.bottom);
+
+    for (size_t i = 0; i < totalCount; ++i) {
+        const int rowTop = viewport.top - state->audioTracksScrollY + static_cast<int>(i) * kAudioTracksRowStride;
+        const RECT row = {viewport.left, rowTop, viewport.right, rowTop + kAudioTracksRowHeight};
+        if (row.bottom < viewport.top || row.top > viewport.bottom) {
+            continue;
+        }
+        const AudioTrackPickerItem& item = state->audioTracksSpec.items[i];
+        if (state->audioTracksHoverRow == static_cast<int>(i)) {
+            DrawRoundedPanel(dc, row, Gdiplus::Color(255, 44, 44, 50), Gdiplus::Color(255, 44, 44, 50), 7);
+        }
+        const RECT box = {row.left + 12, row.top + 9, row.left + 30, row.top + 27};
+        if (state->audioTracksSpec.radioMode) {
+            DrawAudioTrackRadio(dc, box, item.checked);
+        } else {
+            DrawAudioTrackCheckbox(dc, box, item.checked);
+        }
+
+        int textRight = row.right - 12;
+        if (!item.countBadge.empty()) {
+            const int badgeTextWidth = TextWidth(dc, item.countBadge, smallFont);
+            const RECT pill = {
+                row.right - 10 - badgeTextWidth - 18,
+                row.top + 7,
+                row.right - 10,
+                row.top + 29
+            };
+            DrawRoundedPanel(dc, pill, Gdiplus::Color(255, 44, 44, 50), Gdiplus::Color(255, 58, 58, 64), 10);
+            DrawTextBlock(dc, item.countBadge, pill, kMutedTextColor, smallFont, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            textRight = pill.left - 10;
+        }
+
+        const int labelLeft = row.left + 42;
+        if (item.tag.empty()) {
+            DrawTextBlock(
+                dc,
+                item.label,
+                {labelLeft, row.top, textRight, row.bottom},
+                kTextColor,
+                textFont,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+            );
+        } else {
+            const int labelWidth = TextWidth(dc, item.label, textFont);
+            const int labelEnd = std::min(textRight, labelLeft + labelWidth);
+            DrawTextBlock(
+                dc,
+                item.label,
+                {labelLeft, row.top, labelEnd, row.bottom},
+                kTextColor,
+                textFont,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+            );
+            if (labelEnd + 4 < textRight) {
+                DrawTextBlock(
+                    dc,
+                    L" — " + item.tag,
+                    {labelEnd, row.top, textRight, row.bottom},
+                    kMutedTextColor,
+                    textFont,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+                );
+            }
+        }
+    }
+
+    RestoreDC(dc, clipState);
+
+    if (AudioTracksMaxScroll(state) > 0) {
+        const RECT scrollbar = AudioTracksScrollbarRect(state, client.right);
+        const RECT thumb = AudioTracksScrollbarThumb(state, client.right);
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        Gdiplus::SolidBrush trackBrush(Gdiplus::Color(255, 28, 28, 31));
+        Gdiplus::SolidBrush thumbBrush(Gdiplus::Color(255, 76, 76, 82));
+        graphics.FillRectangle(
+            &trackBrush,
+            static_cast<INT>(scrollbar.left + 3),
+            static_cast<INT>(scrollbar.top + 2),
+            6,
+            static_cast<INT>(scrollbar.bottom - scrollbar.top - 4)
+        );
+        graphics.FillRectangle(
+            &thumbBrush,
+            static_cast<INT>(thumb.left),
+            static_cast<INT>(thumb.top),
+            static_cast<INT>(thumb.right - thumb.left),
+            static_cast<INT>(thumb.bottom - thumb.top)
+        );
+    }
+
+    if (!state->audioTracksSpec.footerNote.empty()) {
+        const int buttonY = client.bottom - kDialogPanelInset - kDialogButtonInset - kDialogButtonHeight;
+        const int buttonsLeft = client.right - kDialogPanelInset - kDialogButtonInset - 122 - kDialogButtonGap - 114 - 12;
+        DrawTextBlock(
+            dc,
+            state->audioTracksSpec.footerNote,
+            {kAudioTracksPadding, buttonY, buttonsLeft, buttonY + kDialogButtonHeight},
+            kMutedTextColor,
+            smallFont,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+        );
+    }
+
+    DeleteObject(titleFont);
+    DeleteObject(textFont);
+    DeleteObject(mediumFont);
+    DeleteObject(smallFont);
+    DeleteObject(headerIconFont);
 }
 
 void DrawUtilityStatusLine(
@@ -3102,9 +3545,7 @@ void DrawSettingsDialog(DialogState* state, HDC dc, const RECT& client) {
     DrawTextBlock(dc, sectionTitle, {content.left, content.top + 2, content.right, content.top + 36}, kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     DrawTextBlock(dc, sectionSubtitle, {content.left, content.top + 36, content.right, content.top + 64}, kMutedTextColor, textFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    const bool scrollableSection =
-        state->settingsSection == SettingsSection::Downloads ||
-        state->settingsSection == SettingsSection::Tools;
+    const bool scrollableSection = IsSettingsSectionScrollable(state->settingsSection);
     const int cardsClipState = scrollableSection ? SaveDC(dc) : 0;
     if (scrollableSection) {
         const RECT viewport = SettingsCardsViewportRect(state, client.right, client.bottom);
@@ -3228,6 +3669,14 @@ void DrawSettingsDialog(DialogState* state, HDC dc, const RECT& client) {
             kMutedTextColor,
             textFont,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+        );
+        DrawSettingsCard(
+            dc,
+            SettingsTranslationYoutubeAudioCardRect(state, client.right, client.bottom),
+            L"dialog.youtube_audio_tracks",
+            L"dialog.youtube_audio_tracks_description",
+            labelFont,
+            textFont
         );
         DrawSettingsCard(
             dc,
@@ -3986,6 +4435,10 @@ void CreateSettingsControls(DialogState* state) {
     HWND voiceTrackButton = CreateDarkButton(state->window, state->instance, VoiceOverFfmpegModeDisplayText(VoiceOverFfmpegMode::AudioTrack).c_str(), IdVoiceModeTrack, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::AudioTrack);
     HWND voiceMixButton = CreateDarkButton(state->window, state->instance, VoiceOverFfmpegModeDisplayText(VoiceOverFfmpegMode::Mix).c_str(), IdVoiceModeMix, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Mix);
     MarkSegmentButtons({voiceOffButton, voiceTrackButton, voiceMixButton});
+    HWND youtubeAudioOriginalButton = CreateDarkButton(state->window, state->instance, L"dialog.youtube_audio_original", IdYoutubeAudioOriginal, state->workingConfig.youtubeAudioMode == YoutubeAudioMode::Original);
+    HWND youtubeAudioDubButton = CreateDarkButton(state->window, state->instance, L"dialog.youtube_audio_dub", IdYoutubeAudioDub, state->workingConfig.youtubeAudioMode == YoutubeAudioMode::Dub);
+    HWND youtubeAudioAskButton = CreateDarkButton(state->window, state->instance, L"dialog.youtube_audio_ask", IdYoutubeAudioAsk, state->workingConfig.youtubeAudioMode == YoutubeAudioMode::Ask);
+    MarkSegmentButtons({youtubeAudioOriginalButton, youtubeAudioDubButton, youtubeAudioAskButton});
     HWND voiceVolumeMinusButton = CreateDarkButton(state->window, state->instance, L"-", IdVoiceVolumeMinus, false);
     HWND voiceVolumePlusButton = CreateDarkButton(state->window, state->instance, L"+", IdVoiceVolumePlus, false);
     HWND transcriptionToolsButton = CreateDarkButton(state->window, state->instance, L"dialog.open_tools", IdTranscriptionOpenTools, false);
@@ -4093,6 +4546,9 @@ void CreateSettingsControls(DialogState* state) {
     const std::wstring voiceMixTooltip = FfmpegGatedOptionTooltip(L"dialog.mix_translation_with_the_original_audio_track");
     AddDialogTooltip(state, voiceTrackButton, voiceTrackTooltip);
     AddDialogTooltip(state, voiceMixButton, voiceMixTooltip);
+    AddDialogTooltip(state, youtubeAudioOriginalButton, L"dialog.youtube_audio_original_tooltip");
+    AddDialogTooltip(state, youtubeAudioDubButton, L"dialog.youtube_audio_dub_tooltip");
+    AddDialogTooltip(state, youtubeAudioAskButton, L"dialog.youtube_audio_ask_tooltip");
     AddDialogTooltip(state, voiceVolumeMinusButton, L"dialog.decreases_the_original_track_volume_while_mixing");
     AddDialogTooltip(state, voiceVolumePlusButton, L"dialog.increases_the_original_track_volume_while_mixing");
     AddDialogTooltip(state, transcriptionToolsButton, L"dialog.goes_to_tool_selection_and_installation");
@@ -4314,6 +4770,10 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                 CreateProgressControls(state);
             } else if (state->type == DialogType::Logs) {
                 CreateLogsControls(state);
+            } else if (state->type == DialogType::AudioTracks) {
+                CreateDarkButton(state->window, state->instance, L"dialog.cancel", IdCancel, false, false);
+                CreateDarkButton(state->window, state->instance, L"app.download", IdOk, true, false);
+                UpdateAudioTracksOkEnabled(state);
             } else {
                 CreateMessageControls(state);
             }
@@ -4377,6 +4837,8 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     DrawLogsDialog(state, dc, client);
                 } else if (state->type == DialogType::AffectedFiles) {
                     DrawAffectedFilesDialog(state, dc, client);
+                } else if (state->type == DialogType::AudioTracks) {
+                    DrawAudioTracksDialog(state, dc, client);
                 } else {
                     DrawMessageDialog(state, dc, client);
                 }
@@ -4412,9 +4874,98 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                 return 0;
             }
         }
+        if (state && state->type == DialogType::AudioTracks) {
+            RECT client = {};
+            GetClientRect(window, &client);
+            const POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const int maxScroll = AudioTracksMaxScroll(state);
+            if (maxScroll > 0) {
+                const RECT scrollbar = AudioTracksScrollbarRect(state, client.right);
+                if (PtInRect(&scrollbar, point)) {
+                    const RECT thumb = AudioTracksScrollbarThumb(state, client.right);
+                    if (PtInRect(&thumb, point)) {
+                        state->audioTracksScrollbarDragging = true;
+                        state->audioTracksScrollbarDragStartY = point.y;
+                        state->audioTracksScrollbarDragStartScrollY = state->audioTracksScrollY;
+                        SetCapture(window);
+                    } else {
+                        const RECT viewport = AudioTracksListViewportRect(state, client.right);
+                        const int page = viewport.bottom - viewport.top;
+                        state->audioTracksScrollY = std::clamp(
+                            state->audioTracksScrollY + (point.y < thumb.top ? -page : page),
+                            0,
+                            maxScroll
+                        );
+                        InvalidateRect(window, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
+            const int hit = HitTestAudioTracksRow(state, client.right, point);
+            if (hit == -1 && !state->audioTracksSpec.radioMode) {
+                const bool allChecked = CountSelectedAudioTracks(state) == state->audioTracksSpec.items.size();
+                for (AudioTrackPickerItem& item : state->audioTracksSpec.items) {
+                    item.checked = !allChecked;
+                }
+                UpdateAudioTracksOkEnabled(state);
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            if (hit >= 0 && hit < static_cast<int>(state->audioTracksSpec.items.size())) {
+                if (state->audioTracksSpec.radioMode) {
+                    for (size_t i = 0; i < state->audioTracksSpec.items.size(); ++i) {
+                        state->audioTracksSpec.items[i].checked = (static_cast<int>(i) == hit);
+                    }
+                } else {
+                    state->audioTracksSpec.items[static_cast<size_t>(hit)].checked =
+                        !state->audioTracksSpec.items[static_cast<size_t>(hit)].checked;
+                }
+                UpdateAudioTracksOkEnabled(state);
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+        }
         break;
 
     case WM_MOUSEMOVE:
+        if (state && state->audioTracksScrollbarDragging) {
+            RECT client = {};
+            GetClientRect(window, &client);
+            const RECT scrollbar = AudioTracksScrollbarRect(state, client.right);
+            const RECT thumb = AudioTracksScrollbarThumb(state, client.right);
+            const int maxScroll = AudioTracksMaxScroll(state);
+            const int trackTravel = std::max(
+                1,
+                static_cast<int>(scrollbar.bottom - scrollbar.top) - 4 -
+                    static_cast<int>(thumb.bottom - thumb.top)
+            );
+            const int dy = GET_Y_LPARAM(lParam) - state->audioTracksScrollbarDragStartY;
+            const int nextScroll = std::clamp(
+                state->audioTracksScrollbarDragStartScrollY + (dy * maxScroll) / trackTravel,
+                0,
+                maxScroll
+            );
+            if (nextScroll != state->audioTracksScrollY) {
+                state->audioTracksScrollY = nextScroll;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (state && state->type == DialogType::AudioTracks) {
+            if (!state->audioTracksTrackingMouse) {
+                TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, window, 0};
+                TrackMouseEvent(&track);
+                state->audioTracksTrackingMouse = true;
+            }
+            RECT client = {};
+            GetClientRect(window, &client);
+            const POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const int nextHover = HitTestAudioTracksRow(state, client.right, point);
+            if (nextHover != state->audioTracksHoverRow) {
+                state->audioTracksHoverRow = nextHover;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
         if (state && state->settingsScrollbarDragging) {
             RECT client = {};
             GetClientRect(window, &client);
@@ -4441,7 +4992,25 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
         }
         break;
 
+    case WM_MOUSELEAVE:
+        if (state && state->type == DialogType::AudioTracks) {
+            state->audioTracksTrackingMouse = false;
+            if (state->audioTracksHoverRow != -2) {
+                state->audioTracksHoverRow = -2;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+
     case WM_LBUTTONUP:
+        if (state && state->audioTracksScrollbarDragging) {
+            state->audioTracksScrollbarDragging = false;
+            if (GetCapture() == window) {
+                ReleaseCapture();
+            }
+            return 0;
+        }
         if (state && state->settingsScrollbarDragging) {
             state->settingsScrollbarDragging = false;
             if (GetCapture() == window) {
@@ -4452,18 +5021,32 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
         break;
 
     case WM_MOUSEWHEEL:
+        if (state && state->type == DialogType::AudioTracks) {
+            const int maxScroll = AudioTracksMaxScroll(state);
+            if (maxScroll > 0) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                const int nextScroll = SettingsScrollOffsetAfterWheel(
+                    state->audioTracksScrollY,
+                    AudioTracksContentHeight(state),
+                    AudioTracksVisibleListHeight(state),
+                    delta
+                );
+                if (nextScroll != state->audioTracksScrollY) {
+                    state->audioTracksScrollY = nextScroll;
+                    InvalidateRect(window, nullptr, FALSE);
+                }
+                return 0;
+            }
+        }
         if (state && state->type == DialogType::Settings &&
-            (state->settingsSection == SettingsSection::Downloads ||
-             state->settingsSection == SettingsSection::Tools)) {
+            IsSettingsSectionScrollable(state->settingsSection)) {
             RECT client = {};
             GetClientRect(window, &client);
             const int maxScroll = SettingsMaxScroll(state, client.right, client.bottom);
             if (maxScroll > 0) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 const RECT viewport = SettingsCardsViewportRect(state, client.right, client.bottom);
-                const int contentHeight = state->settingsSection == SettingsSection::Downloads
-                    ? SettingsDownloadsContentHeight()
-                    : SettingsToolsContentHeight(state);
+                const int contentHeight = SettingsSectionContentHeight(state);
                 const int nextScroll = SettingsScrollOffsetAfterWheel(
                     state->settingsScrollY,
                     contentHeight,
@@ -4749,10 +5332,25 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                 ShowSettingsComboMenu(state, GetDlgItem(window, IdVotSubtitleLanguageEdit), SettingsComboTarget::VotSubtitle);
                 return 0;
             case IdVoiceLanguageEdit:
-                if (!IsVotReady(state)) {
+                ShowSettingsComboMenu(state, GetDlgItem(window, IdVoiceLanguageEdit), SettingsComboTarget::VoiceOver);
+                return 0;
+            case IdYoutubeAudioOriginal:
+                state->workingConfig.youtubeAudioMode = YoutubeAudioMode::Original;
+                RefreshSettingsButtons(state);
+                return 0;
+            case IdYoutubeAudioDub:
+                if (!IsFfmpegReady(state)) {
                     return 0;
                 }
-                ShowSettingsComboMenu(state, GetDlgItem(window, IdVoiceLanguageEdit), SettingsComboTarget::VoiceOver);
+                state->workingConfig.youtubeAudioMode = YoutubeAudioMode::Dub;
+                RefreshSettingsButtons(state);
+                return 0;
+            case IdYoutubeAudioAsk:
+                if (!IsFfmpegReady(state)) {
+                    return 0;
+                }
+                state->workingConfig.youtubeAudioMode = YoutubeAudioMode::Ask;
+                RefreshSettingsButtons(state);
                 return 0;
             case IdVoiceModeOff:
                 if (!IsVotReady(state)) {
@@ -5105,6 +5703,16 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     if (state->savedResult) {
                         *state->savedResult = true;
                     }
+                } else if (state->type == DialogType::AudioTracks && state->savedResult && state->audioTracksSelection) {
+                    if (CountSelectedAudioTracks(state) == 0) {
+                        return 0;
+                    }
+                    state->audioTracksSelection->clear();
+                    state->audioTracksSelection->reserve(state->audioTracksSpec.items.size());
+                    for (const AudioTrackPickerItem& item : state->audioTracksSpec.items) {
+                        state->audioTracksSelection->push_back(item.checked);
+                    }
+                    *state->savedResult = true;
                 } else if ((state->type == DialogType::Confirmation || state->type == DialogType::AffectedFiles) && state->savedResult) {
                     if (state->inputResult) {
                         *state->inputResult = GetChildText(window, IdTextInput);
@@ -6277,6 +6885,38 @@ bool ShowAffectedFilesOverwriteDialog(
     HDC screen = GetDC(nullptr);
     RECT frame = {0, 0, kAffectedDialogWidth, AffectedDialogClientHeight(screen, state)};
     ReleaseDC(nullptr, screen);
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    ShowModal(state, frame.right - frame.left, frame.bottom - frame.top);
+    return confirmed;
+}
+
+bool ShowAudioTracksDialog(
+    HWND owner,
+    HINSTANCE instance,
+    const AudioTrackPickerSpec& spec,
+    std::vector<bool>& selected
+) {
+    if (spec.items.empty()) {
+        return false;
+    }
+
+    auto* state = new DialogState{};
+    state->type = DialogType::AudioTracks;
+    state->instance = instance;
+    state->owner = owner;
+    state->title = spec.windowTitle;
+    state->audioTracksSpec = spec;
+    if (selected.size() == spec.items.size()) {
+        for (size_t i = 0; i < spec.items.size(); ++i) {
+            state->audioTracksSpec.items[i].checked = selected[i];
+        }
+    }
+    state->audioTracksSelection = &selected;
+    bool confirmed = false;
+    state->savedResult = &confirmed;
+
+    const int clientWidth = spec.footerNote.empty() ? 540 : 570;
+    RECT frame = {0, 0, clientWidth, AudioTracksDialogClientHeight(state)};
     AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
     ShowModal(state, frame.right - frame.left, frame.bottom - frame.top);
     return confirmed;

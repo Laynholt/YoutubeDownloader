@@ -65,18 +65,33 @@ std::vector<std::wstring> BuildVotUploadAudioArguments(
     const std::filesystem::path& mediaPath,
     const std::filesystem::path& uploadAudioPath
 );
+struct MediaAudioStreamInfo {
+    size_t audioIndex = 0;
+    std::wstring language;
+    std::wstring title;
+    std::wstring handlerName;
+
+    bool operator==(const MediaAudioStreamInfo&) const = default;
+};
+
 bool UsesLivelyVoice(const VoiceOverTranslationRequest& request);
+std::vector<MediaAudioStreamInfo> ParseAudioStreamsFromFfmpegOutput(const std::wstring& ffmpegOutput);
+size_t CountAudioStreamsFromFfmpegOutput(const std::wstring& ffmpegOutput);
+std::wstring VotAudioTrackTitle(const std::wstring& language);
 std::vector<std::wstring> BuildVoiceOverAudioTrackArguments(
     const std::filesystem::path& mediaPath,
     const std::filesystem::path& translationAudioPath,
     const std::filesystem::path& outputVideoPath,
-    const std::wstring& language
+    const std::wstring& language,
+    const std::vector<MediaAudioStreamInfo>& existingAudioStreams = {MediaAudioStreamInfo{0}}
 );
 std::vector<std::wstring> BuildVoiceOverMixArguments(
     const std::filesystem::path& mediaPath,
     const std::filesystem::path& translationAudioPath,
     const std::filesystem::path& outputVideoPath,
-    int originalVolumePercent
+    int originalVolumePercent,
+    const std::wstring& language = L"ru",
+    const std::vector<MediaAudioStreamInfo>& existingAudioStreams = {MediaAudioStreamInfo{0}}
 );
 
 class VoiceOverTranslationClient {

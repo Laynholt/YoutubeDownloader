@@ -4539,6 +4539,356 @@ void TestOwnWindowVisibleStyleIgnoresHiddenParent() {
     DestroyWindow(parent);
 }
 
+void TestConfigYoutubeAudioModeRoundTripAndNormalization() {
+    const fs::path root = MakeTempRoot(L"YoutubeDownloaderTests_YoutubeAudioConfig");
+    const AppPaths paths(root);
+    AppConfig config = ConfigStore::Load(paths);
+    Require(config.youtubeAudioMode == YoutubeAudioMode::Original, "default youtube audio mode must be Original");
+
+    for (YoutubeAudioMode mode : {YoutubeAudioMode::Original, YoutubeAudioMode::Dub, YoutubeAudioMode::Ask}) {
+        config.youtubeAudioMode = mode;
+        ConfigStore::Save(paths, config);
+        const AppConfig loaded = ConfigStore::Load(paths);
+        Require(loaded.youtubeAudioMode == mode, "youtube_audio_mode round-trip mismatch");
+    }
+
+    {
+        std::ofstream out(paths.configPath(), std::ios::binary | std::ios::trunc);
+        out << R"json({"youtube_audio_mode":"something_unknown"})json";
+    }
+    Require(
+        ConfigStore::Load(paths).youtubeAudioMode == YoutubeAudioMode::Original,
+        "unknown youtube_audio_mode should normalize to Original"
+    );
+}
+
+void TestAudioTrackParsingFromPreviewFormats() {
+    const std::string json = R"json({
+        "id": "abc12345678",
+        "title": "Multi-track Video",
+        "formats": [
+            {"format_id": "137", "vcodec": "avc1", "acodec": "none", "language": "en-US", "format_note": "1080p"},
+            {"format_id": "233-0", "vcodec": "none", "acodec": "mp4a", "language": "ru", "format_note": "Русский - dubbed"},
+            {"format_id": "140-0", "vcodec": "none", "acodec": "mp4a", "language": "ru", "language_preference": -1, "format_note": "Russian, medium"},
+            {"format_id": "251-0", "vcodec": "none", "acodec": "opus", "language": "ru", "language_preference": -1, "format_note": "Russian, medium"},
+            {"format_id": "233-1", "vcodec": "none", "acodec": "mp4a", "language": "es", "format_note": "Español - dubbed-auto"},
+            {"format_id": "140-1", "vcodec": "none", "acodec": "mp4a", "language": "es", "language_preference": -1, "format_note": "Spanish, medium"},
+            {"format_id": "233-2", "vcodec": "none", "acodec": "mp4a", "language": "en-desc", "language_preference": -10, "format_note": "English - descriptive"},
+            {"format_id": "233-3", "vcodec": "none", "acodec": "mp4a", "language": "en-US", "language_preference": 10, "format_note": "American English - original (original)"},
+            {"format_id": "140-drc", "vcodec": "none", "acodec": "mp4a", "language": "en-US", "language_preference": 10, "format_note": "English (US) original (default), medium, DRC"},
+            {"format_id": "251-drc", "vcodec": "none", "acodec": "opus", "language": "en-US", "language_preference": 10, "format_note": "English (US) original (default), medium, DRC"},
+            {"format_id": "140-3", "vcodec": "none", "acodec": "mp4a", "language": "en-US", "language_preference": 10, "format_note": "English (US) original (default), medium"}
+        ]
+    })json";
+
+    const VideoPreview preview = ParseVideoPreviewJson(json);
+    Require(preview.audioTracks.size() == 4, "expected 4 distinct collapsed audio tracks");
+    auto hasTrack = [&](const std::wstring& lang, AudioTrackKind kind) {
+        return std::ranges::find(preview.audioTracks, AudioTrackInfo{lang, kind}) != preview.audioTracks.end();
+    };
+    Require(hasTrack(L"en-US", AudioTrackKind::Original), "en-US original track missing");
+    Require(hasTrack(L"ru", AudioTrackKind::Dubbed), "ru dubbed track missing or duplicated with DASH other");
+    Require(hasTrack(L"es", AudioTrackKind::AutoDubbed), "es auto-dubbed track missing");
+    Require(hasTrack(L"en-desc", AudioTrackKind::Descriptive), "en-desc descriptive track missing");
+
+    // Fallback when no format_note mentions "original": highest language_preference becomes Original.
+    const std::string fallbackJson = R"json({
+        "id": "def12345678",
+        "title": "Preference Fallback",
+        "formats": [
+            {"format_id": "140-0", "vcodec": "none", "acodec": "mp4a", "language": "fr", "language_preference": -1, "format_note": "French, medium"},
+            {"format_id": "140-1", "vcodec": "none", "acodec": "mp4a", "language": "de", "language_preference": 10, "format_note": "German, medium"},
+            {"format_id": "140-2", "vcodec": "none", "acodec": "mp4a", "language": "de-desc", "language_preference": -10, "format_note": "German descriptive"}
+        ]
+    })json";
+    const VideoPreview fallback = ParseVideoPreviewJson(fallbackJson);
+    Require(fallback.audioTracks.size() == 3, "fallback should parse 3 tracks");
+    Require(
+        std::ranges::find(fallback.audioTracks, AudioTrackInfo{L"de", AudioTrackKind::Original}) != fallback.audioTracks.end(),
+        "highest language_preference track should become Original"
+    );
+}
+
+void TestAudioTrackSelectionAndPlaylistAggregation() {
+    VideoPreview video;
+    video.audioTracks = {
+        {L"es", AudioTrackKind::AutoDubbed},
+        {L"ru", AudioTrackKind::AutoDubbed},
+        {L"ru", AudioTrackKind::Dubbed},
+        {L"en-desc", AudioTrackKind::Descriptive},
+        {L"en-US", AudioTrackKind::Original}
+    };
+
+    // Automatic Dub mode: prefers Dubbed over AutoDubbed, ignores descriptive, matches en vs en-US.
+    const auto ruDub = ResolveAutomaticDubAudioTracks(video, L"ru");
+    Require(ruDub.size() == 1, "automatic dub should pick one Russian track");
+    Require(ruDub[0].language == L"ru" && ruDub[0].kind == AudioTrackKind::Dubbed, "automatic dub should prefer Dubbed over AutoDubbed");
+    Require(ruDub[0].disambiguateKind, "same-language Dubbed and AutoDubbed should set disambiguateKind");
+
+    const auto enDub = ResolveAutomaticDubAudioTracks(video, L"en");
+    Require(enDub.empty(), "when original is en-US and only descriptive is en-desc, dub mode must return empty (original)");
+
+    const auto deDub = ResolveAutomaticDubAudioTracks(video, L"de");
+    Require(deDub.empty(), "when target dub is absent, dub mode must return empty (original)");
+
+    VideoPreview singleTrackVideo;
+    singleTrackVideo.audioTracks = {{L"en", AudioTrackKind::Original}};
+    Require(ResolveAutomaticDubAudioTracks(singleTrackVideo, L"ru").empty(), "single-track video must return empty in dub mode");
+
+    // Sorting and pre-selection for single video picker.
+    const auto sorted = SortAudioTracksForDisplay(video.audioTracks, L"ru");
+    Require(sorted.size() == 5, "sorted track count mismatch");
+    Require(sorted[0].kind == AudioTrackKind::Original, "original must be first");
+    Require(sorted[1].language == L"ru" && sorted[1].kind == AudioTrackKind::Dubbed, "myLanguage Dubbed must follow original");
+
+    const auto defaultSel = DefaultSingleVideoTrackSelection(sorted, L"ru", false);
+    Require(defaultSel[0] && defaultSel[1] && !defaultSel[2] && !defaultSel[3] && !defaultSel[4],
+        "default selection should pre-check original and preferred myLanguage dub only");
+
+    const auto audioOnlySel = DefaultSingleVideoTrackSelection(sorted, L"ru", true);
+    Require(audioOnlySel[0] && !audioOnlySel[1], "audio-only mode should pre-select only one track");
+
+    // Selecting only Original yields empty list so yt-dlp command stays identical.
+    std::vector<bool> onlyOriginal(sorted.size(), false);
+    onlyOriginal[0] = true;
+    Require(BuildSingleVideoAudioTrackChoices(sorted, onlyOriginal).empty(),
+        "selecting only original must produce empty audioTracks");
+
+    const auto twoChoices = BuildSingleVideoAudioTrackChoices(sorted, defaultSel);
+    Require(twoChoices.size() == 2, "selecting original + Russian should produce 2 choices");
+    Require(twoChoices[0].language == L"en-US" && twoChoices[1].language == L"ru", "choice order should keep original first");
+
+    // Playlist aggregation.
+    VideoPreview plEntry1;
+    plEntry1.audioTracks = {{L"en-US", AudioTrackKind::Original}, {L"ru", AudioTrackKind::Dubbed}, {L"es", AudioTrackKind::AutoDubbed}};
+    VideoPreview plEntry2;
+    plEntry2.audioTracks = {{L"ja", AudioTrackKind::Original}, {L"ru", AudioTrackKind::Dubbed}};
+    VideoPreview plEntry3;
+    plEntry3.audioTracks = {{L"en", AudioTrackKind::Original}}; // single track
+
+    const std::vector<VideoPreview> singleOnlyPlaylist = {plEntry3};
+    Require(BuildPlaylistAudioTrackOptions(singleOnlyPlaylist, L"ru").empty(),
+        "playlist with no multi-track videos must not show picker");
+
+    const std::vector<VideoPreview> playlist = {plEntry1, plEntry2, plEntry3};
+    const auto plOptions = BuildPlaylistAudioTrackOptions(playlist, L"ru");
+    Require(plOptions.size() == 3, "playlist should aggregate Original + ru dubbed + es auto-dubbed");
+    Require(plOptions[0].isOriginal, "first playlist option must be Original");
+    Require(plOptions[1].primaryLanguage == L"ru" && plOptions[1].videoCount == 2 && plOptions[1].totalVideos == 3,
+        "ru dub should appear in 2 of 3 videos");
+    Require(plOptions[2].primaryLanguage == L"es" && plOptions[2].videoCount == 1 && plOptions[2].totalVideos == 3,
+        "es auto-dub should appear in 1 of 3 videos");
+
+    const auto plDefault = DefaultPlaylistTrackSelection(plOptions, L"ru");
+    Require(plDefault[0] && plDefault[1] && !plDefault[2], "playlist default should check Original + myLanguage dub");
+
+    // Resolve each entry: entry 1 & 2 get Original + ru, entry 3 gets empty.
+    const auto res1 = ResolvePlaylistEntryAudioTracks(plEntry1, plOptions, plDefault);
+    Require(res1.size() == 2 && res1[0].language == L"en-US" && res1[1].language == L"ru", "entry 1 tracks mismatch");
+    const auto res2 = ResolvePlaylistEntryAudioTracks(plEntry2, plOptions, plDefault);
+    Require(res2.size() == 2 && res2[0].language == L"ja" && res2[1].language == L"ru", "entry 2 tracks mismatch");
+    const auto res3 = ResolvePlaylistEntryAudioTracks(plEntry3, plOptions, plDefault);
+    Require(res3.empty(), "single-track playlist entry should fall back to empty (original)");
+
+    // If user checks ONLY Spanish auto-dub, entry 2 has no Spanish so it must fall back to original (empty).
+    const std::vector<bool> onlySpanish = {false, false, true};
+    const auto res1Es = ResolvePlaylistEntryAudioTracks(plEntry1, plOptions, onlySpanish);
+    Require(res1Es.size() == 1 && res1Es[0].language == L"es", "entry 1 should get only Spanish");
+    const auto res2Es = ResolvePlaylistEntryAudioTracks(plEntry2, plOptions, onlySpanish);
+    Require(res2Es.empty(), "entry 2 without Spanish must fall back to original (empty)");
+}
+
+void TestYtDlpDownloadArgumentsWithAudioTracks() {
+    YtDlpDownloadRequest base;
+    base.url = L"https://www.youtube.com/watch?v=test";
+    base.outputDirectory = L"C:\\Downloads";
+    base.ffmpegAvailable = true;
+    base.quality = L"1080p";
+    base.container = L"mp4";
+
+    const auto unchanged = BuildDownloadArguments(base);
+    Require(!ContainsArg(unchanged, L"--audio-multistreams"), "empty audioTracks must not add --audio-multistreams");
+    Require(!ContainsArg(unchanged, L"--postprocessor-args"), "empty audioTracks without mergeProgressFile must not add --postprocessor-args");
+
+    YtDlpDownloadRequest multi = base;
+    multi.audioTracks = {
+        {L"en-US", AudioTrackKind::Original, L"English (оригинал)", false},
+        {L"ru", AudioTrackKind::Dubbed, L"Русский (дубляж)", false}
+    };
+    const fs::path progressFile = L"C:/Temp/merge.progress";
+    const auto multiArgs = BuildDownloadArguments(multi, nullptr, progressFile);
+    Require(ContainsArg(multiArgs, L"--audio-multistreams"), "2 audio tracks must add --audio-multistreams");
+    const std::wstring format = multiArgs.at(ArgIndex(multiArgs, L"--format") + 1);
+    Require(
+        format == L"bestvideo[height<=1080][ext=mp4]+(bestaudio[language=en-US][ext=m4a]/bestaudio[language=en-US])+(bestaudio[language=ru][ext=m4a]/bestaudio[language=ru])/best",
+        "multi-track mp4 format string mismatch"
+    );
+    Require(ContainsArg(multiArgs, L"--postprocessor-args"), "multi-track download must include --postprocessor-args");
+    const std::wstring pp = multiArgs.at(ArgIndex(multiArgs, L"--postprocessor-args") + 1);
+    Require(pp.starts_with(L"Merger+ffmpeg_o:-progress \"C:/Temp/merge.progress\" -stats_period 0.2 "),
+        "Merger+ffmpeg_o must keep progress args before track metadata");
+    Require(pp.find(L"-metadata:s:a:0 language=eng") != std::wstring::npos, "track 0 language metadata missing");
+    Require(pp.find(L"-metadata:s:a:0 \"title=English (оригинал)\"") != std::wstring::npos, "track 0 title metadata missing");
+    Require(pp.find(L"-disposition:a:0 default") != std::wstring::npos, "track 0 default disposition missing");
+    Require(pp.find(L"-metadata:s:a:1 language=rus") != std::wstring::npos, "track 1 language metadata missing");
+    Require(pp.find(L"-metadata:s:a:1 \"title=Русский (дубляж)\"") != std::wstring::npos, "track 1 title metadata missing");
+    Require(pp.find(L"-disposition:a:1 0") != std::wstring::npos, "track 1 non-default disposition missing");
+
+    // Without mergeProgressFile, metadata is still emitted in a single Merger+ffmpeg_o string.
+    const auto multiNoProgress = BuildDownloadArguments(multi);
+    Require(ContainsArg(multiNoProgress, L"--postprocessor-args"), "metadata must be emitted even without mergeProgressFile");
+    const std::wstring ppNoProg = multiNoProgress.at(ArgIndex(multiNoProgress, L"--postprocessor-args") + 1);
+    Require(ppNoProg.starts_with(L"Merger+ffmpeg_o:-metadata:s:a:0 language=eng"), "Merger+ffmpeg_o without progress mismatch");
+
+    // Audio-only mode: single selector, no --audio-multistreams, no merger metadata.
+    YtDlpDownloadRequest audioOnly = base;
+    audioOnly.quality = L"audio";
+    audioOnly.audioTracks = {{L"ru", AudioTrackKind::Dubbed, L"Русский (дубляж)", false}};
+    const auto audioArgs = BuildDownloadArguments(audioOnly);
+    Require(!ContainsArg(audioArgs, L"--audio-multistreams"), "audio-only must not pass --audio-multistreams");
+    Require(audioArgs.at(ArgIndex(audioArgs, L"--format") + 1) == L"bestaudio[language=ru]/bestaudio/best",
+        "audio-only dub format string mismatch");
+
+    // Without FFmpeg: falls back to unchanged format string and no multistreams.
+    YtDlpDownloadRequest noFfmpeg = multi;
+    noFfmpeg.ffmpegAvailable = false;
+    const auto noFfmpegArgs = BuildDownloadArguments(noFfmpeg);
+    Require(!ContainsArg(noFfmpegArgs, L"--audio-multistreams"), "no-FFmpeg download must not pass --audio-multistreams");
+    Require(noFfmpegArgs.at(ArgIndex(noFfmpegArgs, L"--format") + 1) == L"best[height<=1080]/best",
+        "no-FFmpeg format string must remain unchanged");
+
+    // If FFmpeg was removed after a task was queued, RevalidateRequestFfmpeg disables multi-track merge.
+    YtDlpDownloadRequest deletedFfmpeg = multi;
+    deletedFfmpeg.ffmpegExePath = MakeTempRoot(L"YoutubeDownloaderTests_MissingFfmpeg") / L"ffmpeg.exe";
+    const YtDlpDownloadRequest revalidated = RevalidateRequestFfmpeg(deletedFfmpeg);
+    Require(!revalidated.ffmpegAvailable, "deleted ffmpeg.exe must mark ffmpegAvailable false");
+    Require(revalidated.audioTracks.empty(), "deleted ffmpeg.exe must clear custom audioTracks");
+    const auto revalidatedArgs = BuildDownloadArguments(revalidated);
+    Require(!ContainsArg(revalidatedArgs, L"--audio-multistreams"), "revalidated missing-FFmpeg request must not pass --audio-multistreams");
+    Require(revalidatedArgs.at(ArgIndex(revalidatedArgs, L"--format") + 1) == L"best[height<=1080]/best",
+        "revalidated missing-FFmpeg request must fall back to single-stream format");
+}
+
+void TestDownloadQueueStoreAudioTracksRoundTripAndLegacy() {
+    const fs::path root = MakeTempRoot(L"YoutubeDownloaderTests_QueueAudioTracks");
+    const AppPaths paths(root);
+
+    DownloadTaskSnapshot task;
+    task.id = 7;
+    task.request.url = L"https://www.youtube.com/watch?v=multi123456";
+    task.request.outputDirectory = root / L"Downloads";
+    task.request.ffmpegAvailable = true;
+    task.request.audioTracks = {
+        {L"en-US", AudioTrackKind::Original, L"English (оригинал)", false},
+        {L"ru", AudioTrackKind::AutoDubbed, L"Русский (автодубляж)", true}
+    };
+    task.title = L"Multi-track task";
+    task.state = DownloadTaskState::Canceled;
+
+    DownloadQueueStore::Save(paths, {task});
+    const auto loaded = DownloadQueueStore::Load(paths);
+    Require(loaded.size() == 1, "expected 1 saved task");
+    Require(loaded[0].request.audioTracks == task.request.audioTracks, "audio_tracks round-trip mismatch");
+
+    // Legacy queue entry without audio_tracks key loads with empty vector.
+    {
+        std::ofstream out(paths.downloadQueuePath(), std::ios::binary | std::ios::trunc);
+        out << R"json({"version":1,"tasks":[{"id":1,"url":"https://youtu.be/legacy12345","state":"Canceled"}]})json";
+    }
+    const auto legacy = DownloadQueueStore::Load(paths);
+    Require(legacy.size() == 1 && legacy[0].request.audioTracks.empty(),
+        "legacy queue entry without audio_tracks should load with empty audioTracks");
+}
+
+void TestVoiceOverAndSubtitleMultiTrackFfmpegArguments() {
+    const std::wstring sampleFfmpegInfo =
+        L"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'video.mp4':\n"
+        L"  Stream #0:0[0x1](und): Video: h264, 1920x1080\n"
+        L"  Stream #0:1[0x2](eng): Audio: aac, 48000 Hz, stereo\n"
+        L"    Metadata:\n"
+        L"      handler_name    : English (оригинал)\n"
+        L"  Stream #0:2[0x3](rus): Audio: aac, 48000 Hz, stereo\n"
+        L"    Metadata:\n"
+        L"      handler_name    : Русский (дубляж)\n"
+        L"  Stream #0:3[0x4](rus): Audio: aac, 48000 Hz, stereo\n"
+        L"    Metadata:\n"
+        L"      handler_name    : Русский (VOT)\n"
+        L"  Stream #0:4[0x5](eng): Subtitle: mov_text\n"
+        L"Output #0, mp4, to 'out.mp4':\n"
+        L"  Stream #0:1: Audio: aac\n";
+    const auto parsedStreams = ParseAudioStreamsFromFfmpegOutput(sampleFfmpegInfo);
+    Require(parsedStreams.size() == 3, "ffmpeg audio stream parser should find 3 Input #0 audio streams");
+    Require(parsedStreams[0].audioIndex == 0 && parsedStreams[0].language == L"eng" && parsedStreams[0].handlerName == L"English (оригинал)",
+        "stream 0 parsed metadata mismatch");
+    Require(parsedStreams[1].audioIndex == 1 && parsedStreams[1].language == L"rus" && parsedStreams[1].handlerName == L"Русский (дубляж)",
+        "stream 1 parsed metadata mismatch");
+    Require(parsedStreams[2].audioIndex == 2 && parsedStreams[2].language == L"rus" && parsedStreams[2].handlerName == L"Русский (VOT)",
+        "stream 2 parsed metadata mismatch");
+    Require(CountAudioStreamsFromFfmpegOutput(sampleFfmpegInfo) == 3,
+        "ffmpeg audio stream counter should count only Input #0 audio streams");
+
+    const fs::path media = L"C:/Videos/multi.mp4";
+    const fs::path votAudio = L"C:/Videos/multi.vot.ru.mp3";
+    const fs::path output = L"C:/Temp/multi.out.mp4";
+    const fs::path srt = L"C:/Temp/multi.srt";
+
+    // Adding VOT to 1-track video targets s:a:1.
+    const auto oneTrackArgs = BuildVoiceOverAudioTrackArguments(media, votAudio, output, L"ru");
+    Require(ContainsArg(oneTrackArgs, L"-metadata:s:a:1"), "1-track VOT audio metadata must target stream 1");
+    Require(ContainsArg(oneTrackArgs, L"handler_name=" + VotAudioTrackTitle(L"ru")),
+        "VOT audio track must set MP4 handler_name");
+
+    // Adding VOT to 3 YouTube tracks keeps all 3 and targets s:a:3.
+    const std::vector<MediaAudioStreamInfo> threeYoutubeTracks = {
+        {0, L"eng", L"", L"English (оригинал)"},
+        {1, L"rus", L"", L"Русский (дубляж)"},
+        {2, L"spa", L"", L"Español (автодубляж)"}
+    };
+    const auto threeTrackArgs = BuildVoiceOverAudioTrackArguments(media, votAudio, output, L"ru", threeYoutubeTracks);
+    Require(ContainsArg(threeTrackArgs, L"0:a?"), "adding VOT without prior VOT track should keep all existing audio streams");
+    Require(ContainsArg(threeTrackArgs, L"-metadata:s:a:3"), "3-track VOT audio metadata must target stream 3");
+    Require(!ContainsArg(threeTrackArgs, L"-metadata:s:a:1"), "3-track VOT audio metadata must not overwrite stream 1");
+    Require(ContainsArg(threeTrackArgs, L"-c:a:3"), "only the new VOT stream should be re-encoded in MP4/MKV");
+
+    // Mix mode keeps ALL YouTube tracks (including original 0:a:0!) and adds mixed VOT as a new track at s:a:3.
+    const auto mixThreeArgs = BuildVoiceOverMixArguments(media, votAudio, output, 25, L"ru", threeYoutubeTracks);
+    Require(mixThreeArgs.at(ArgIndex(mixThreeArgs, L"-filter_complex") + 1).find(L"[0:a:0]volume=0.25") != std::wstring::npos,
+        "VOT mix must mix original audio stream 0:a:0");
+    Require(ContainsArg(mixThreeArgs, L"0:a?"), "VOT mix must keep original and all YouTube dub tracks intact");
+    Require(ContainsArg(mixThreeArgs, L"-metadata:s:a:3"), "VOT mix must tag the new mixed track at stream 3");
+    Require(ContainsArg(mixThreeArgs, L"handler_name=" + VotAudioTrackTitle(L"ru")),
+        "VOT mix track must set MP4 handler_name");
+
+    // Re-translating into Russian replaces the existing Russian VOT track (stream 2) while keeping YouTube original (0) and YouTube Russian dub (1).
+    const auto replaceVotTrackArgs = BuildVoiceOverAudioTrackArguments(media, votAudio, output, L"ru", parsedStreams);
+    Require(!ContainsArg(replaceVotTrackArgs, L"0:a?"), "replacing prior VOT track must map kept streams explicitly");
+    Require(ContainsArg(replaceVotTrackArgs, L"0:a:0") && ContainsArg(replaceVotTrackArgs, L"0:a:1"),
+        "replacing prior VOT track must preserve YouTube original and YouTube Russian dub");
+    Require(!ContainsArg(replaceVotTrackArgs, L"0:a:2"), "prior Russian VOT stream 2 must be dropped when re-translating to Russian");
+    Require(ContainsArg(replaceVotTrackArgs, L"-metadata:s:a:2"), "replacement VOT track must occupy stream 2");
+
+    // Same deduplication in Mix mode, including legacy "VOT Russian" label.
+    const std::vector<MediaAudioStreamInfo> withLegacyVot = {
+        {0, L"eng", L"English (оригинал)", L""},
+        {1, L"rus", L"Русский (дубляж)", L""},
+        {2, L"rus", L"VOT Russian", L""}
+    };
+    const auto replaceMixArgs = BuildVoiceOverMixArguments(media, votAudio, output, 25, L"ru", withLegacyVot);
+    Require(ContainsArg(replaceMixArgs, L"0:a:0") && ContainsArg(replaceMixArgs, L"0:a:1"),
+        "Mix replacement must keep YouTube original and YouTube dub");
+    Require(!ContainsArg(replaceMixArgs, L"0:a:2"), "Mix replacement must drop legacy Russian VOT track");
+    Require(ContainsArg(replaceMixArgs, L"-metadata:s:a:2"), "Mix replacement must write metadata at stream 2");
+
+    // Translating into English when Russian VOT already exists keeps all 3 streams and appends English VOT at stream 3.
+    const auto englishVotArgs = BuildVoiceOverAudioTrackArguments(media, votAudio, output, L"en", parsedStreams);
+    Require(ContainsArg(englishVotArgs, L"0:a?"), "English VOT must keep existing Russian VOT track");
+    Require(ContainsArg(englishVotArgs, L"-metadata:s:a:3"), "English VOT must append at stream 3");
+
+    const auto burnArgs = BuildSubtitleBurnInArguments(media, srt, output);
+    Require(ContainsArg(burnArgs, L"0:v:0") && ContainsArg(burnArgs, L"0:a?"),
+        "subtitle burn-in must map all original audio tracks");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4733,5 +5083,11 @@ int main(int argc, char** argv) {
     TestSettingsScrollBounds();
     TestMainInputEditGeometry();
     TestOwnWindowVisibleStyleIgnoresHiddenParent();
+    TestConfigYoutubeAudioModeRoundTripAndNormalization();
+    TestAudioTrackParsingFromPreviewFormats();
+    TestAudioTrackSelectionAndPlaylistAggregation();
+    TestYtDlpDownloadArgumentsWithAudioTracks();
+    TestDownloadQueueStoreAudioTracksRoundTripAndLegacy();
+    TestVoiceOverAndSubtitleMultiTrackFfmpegArguments();
     return 0;
 }

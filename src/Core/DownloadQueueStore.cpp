@@ -134,6 +134,44 @@ std::vector<std::filesystem::path> PathArrayFromJson(const nlohmann::json& json,
     return paths;
 }
 
+nlohmann::json AudioTracksToJson(const std::vector<AudioTrackChoice>& tracks) {
+    nlohmann::json array = nlohmann::json::array();
+    for (const AudioTrackChoice& track : tracks) {
+        nlohmann::json item;
+        item["language"] = WideToUtf8(track.language);
+        item["kind"] = WideToUtf8(AudioTrackKindToConfigValue(track.kind));
+        item["title"] = WideToUtf8(track.title);
+        if (track.disambiguateKind) {
+            item["disambiguate_kind"] = true;
+        }
+        array.push_back(std::move(item));
+    }
+    return array;
+}
+
+std::vector<AudioTrackChoice> AudioTracksFromJson(const nlohmann::json& json, const char* key) {
+    std::vector<AudioTrackChoice> tracks;
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_array()) {
+        return tracks;
+    }
+    for (const nlohmann::json& item : *it) {
+        if (!item.is_object()) {
+            continue;
+        }
+        AudioTrackChoice track;
+        track.language = WStringFromJson(item, "language");
+        if (track.language.empty()) {
+            continue;
+        }
+        track.kind = AudioTrackKindFromConfigValue(WStringFromJson(item, "kind"));
+        track.title = WStringFromJson(item, "title");
+        track.disambiguateKind = BoolFromJson(item, "disambiguate_kind");
+        tracks.push_back(std::move(track));
+    }
+    return tracks;
+}
+
 nlohmann::json TaskToJson(const DownloadTaskSnapshot& task) {
     nlohmann::json json;
     json["id"] = task.id;
@@ -149,6 +187,9 @@ nlohmann::json TaskToJson(const DownloadTaskSnapshot& task) {
     json["container"] = WideToUtf8(task.request.container);
     json["sponsorblock_mode"] = WideToUtf8(task.request.sponsorBlockMode);
     json["ffmpeg_available"] = task.request.ffmpegAvailable;
+    if (!task.request.audioTracks.empty()) {
+        json["audio_tracks"] = AudioTracksToJson(task.request.audioTracks);
+    }
     json["title"] = WideToUtf8(task.title);
     json["thumbnail_path"] = PathToJsonString(task.thumbnailPath);
     json["state"] = StateToString(task.state);
@@ -205,6 +246,7 @@ std::optional<DownloadTaskSnapshot> TaskFromJson(const nlohmann::json& json) {
         WStringFromJson(json, "sponsorblock_mode", L"off")
     );
     task.request.ffmpegAvailable = BoolFromJson(json, "ffmpeg_available");
+    task.request.audioTracks = AudioTracksFromJson(json, "audio_tracks");
     task.title = WStringFromJson(json, "title");
     task.thumbnailPath = PathFromJsonString(json, "thumbnail_path");
     task.state = StateFromString(json.value("state", "Canceled"));

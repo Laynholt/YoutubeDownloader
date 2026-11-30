@@ -755,13 +755,14 @@ DownloadTaskResult DownloadQueue::DefaultExecutor(
     std::stop_token stopToken,
     const DownloadTaskCallbacks& callbacks
 ) {
-    const std::vector<OutputDirectoryFile> beforeDownload = SnapshotOutputDirectory(task.request.outputDirectory);
+    const YtDlpDownloadRequest effectiveRequest = RevalidateRequestFfmpeg(task.request, m_logger);
+    const std::vector<OutputDirectoryFile> beforeDownload = SnapshotOutputDirectory(effectiveRequest.outputDirectory);
     std::vector<std::filesystem::path> reportedOutputFiles;
     std::mutex reportedOutputMutex;
 
     // yt-dlp captures ffmpeg's stdout/stderr until exit; use ffmpeg's progress file for live updates.
     std::filesystem::path mergeProgressFile;
-    if (task.request.ffmpegAvailable) {
+    if (effectiveRequest.ffmpegAvailable) {
         wchar_t tempDirectory[MAX_PATH] = {}, tempFile[MAX_PATH] = {};
         const auto length = GetTempPathW(MAX_PATH, tempDirectory);
         if (length > 0 && length < MAX_PATH && GetTempFileNameW(tempDirectory, L"ytd", 0, tempFile)) {
@@ -812,10 +813,10 @@ DownloadTaskResult DownloadQueue::DefaultExecutor(
     options.onStdoutLine = handleOutputLine;
     options.onStderrLine = handleOutputLine;
 
-    const ManagedCookieLease cookies(task.request.cookieSource, task.request.cookiesBrowser, task.request.ytDlpExePath, m_logger);
+    const ManagedCookieLease cookies(effectiveRequest.cookieSource, effectiveRequest.cookiesBrowser, effectiveRequest.ytDlpExePath, m_logger);
     ProcessRunResult result;
     try {
-        options.arguments = BuildDownloadArguments(task.request, m_logger, mergeProgressFile, cookies.path());
+        options.arguments = BuildDownloadArguments(effectiveRequest, m_logger, mergeProgressFile, cookies.path());
         if (!mergeProgressFile.empty()) {
             mergeWatcher = std::jthread([&](std::stop_token watcherStop) {
                 std::streamoff offset = 0;

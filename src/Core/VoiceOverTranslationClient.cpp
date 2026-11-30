@@ -2,6 +2,7 @@
 
 #include "PostProcessingFileOps.h"
 #include "ProcessRunner.h"
+#include "YtDlpClient.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -40,17 +41,7 @@ std::wstring SafeLanguageForFile(std::wstring language) {
 }
 
 std::wstring LanguageMetadataCode(const std::wstring& language) {
-    const std::wstring lang = SafeLanguageForFile(language);
-    if (lang == L"ru" || lang == L"rus") {
-        return L"rus";
-    }
-    if (lang == L"en" || lang == L"eng") {
-        return L"eng";
-    }
-    if (lang == L"de" || lang == L"ger" || lang == L"deu") {
-        return L"deu";
-    }
-    return lang;
+    return Iso639_2LanguageCode(SafeLanguageForFile(language));
 }
 
 std::wstring LanguageTitle(const std::wstring& language) {
@@ -250,60 +241,229 @@ bool UsesLivelyVoice(const VoiceOverTranslationRequest& request) {
     return request.livelyVoice && !request.yandexToken.empty() && SafeLanguageForFile(request.targetLanguage) == L"ru";
 }
 
+std::wstring ParseStreamLanguageFromLine(const std::wstring& line, size_t audioTagPos) {
+    const size_t closeParen = line.rfind(L')', audioTagPos);
+    if (closeParen == std::wstring::npos) {
+        return {};
+    }
+    const size_t openParen = line.rfind(L'(', closeParen);
+    if (openParen == std::wstring::npos || openParen + 1 >= closeParen) {
+        return {};
+    }
+    return TrimWhitespace(line.substr(openParen + 1, closeParen - openParen - 1));
+}
+
+bool IsExistingVotTrackForLanguage(const MediaAudioStreamInfo& stream, const std::wstring& targetLanguage) {
+    const std::wstring targetIso = LanguageMetadataCode(targetLanguage);
+    const std::wstring expectedTitle = LowerCopy(VotAudioTrackTitle(targetLanguage));
+    const std::wstring legacyTitle = LowerCopy(L"VOT " + LanguageTitle(targetLanguage));
+
+    auto matchesLabel = [&](const std::wstring& raw) {
+        const std::wstring label = LowerCopy(TrimWhitespace(raw));
+        if (label.empty()) {
+            return false;
+        }
+        if (label == expectedTitle || label == legacyTitle) {
+            return true;
+        }
+        const bool isVotLabel = label.find(L"(vot)") != std::wstring::npos || label.starts_with(L"vot ");
+        if (!isVotLabel) {
+            return false;
+        }
+        return stream.language.empty() || Iso639_2LanguageCode(stream.language) == targetIso;
+    };
+
+    return matchesLabel(stream.title) || matchesLabel(stream.handlerName);
+}
+
+size_t AppendPreservedAudioStreamMaps(
+    std::vector<std::wstring>& args,
+    const std::vector<MediaAudioStreamInfo>& existingAudioStreams,
+    const std::wstring& targetLanguage
+) {
+    std::vector<size_t> keptIndices;
+    keptIndices.reserve(existingAudioStreams.size());
+    for (const MediaAudioStreamInfo& stream : existingAudioStreams) {
+        if (!IsExistingVotTrackForLanguage(stream, targetLanguage)) {
+            keptIndices.push_back(stream.audioIndex);
+        }
+    }
+
+    if (keptIndices.size() == existingAudioStreams.size()) {
+        args.push_back(L"-map");
+        args.push_back(L"0:a?");
+    } else {
+        for (size_t index : keptIndices) {
+            args.push_back(L"-map");
+            args.push_back(L"0:a:" + std::to_wstring(index));
+        }
+    }
+    return keptIndices.size();
+}
+
+void AppendVoiceOverAudioCodecAndMetadata(
+    std::vector<std::wstring>& args,
+    const std::filesystem::path& outputVideoPath,
+    const std::wstring& language,
+    size_t outputAudioIndex
+) {
+    const std::wstring codec = VoiceOverAudioCodecForOutput(outputVideoPath);
+    if (codec == L"libopus") {
+        args.push_back(L"-c:a");
+        args.push_back(codec);
+    } else {
+        // Copy existing YouTube tracks losslessly and encode only the added/replaced VOT track.
+        args.push_back(L"-c:a");
+        args.push_back(L"copy");
+        args.push_back(L"-c:a:" + std::to_wstring(outputAudioIndex));
+        args.push_back(codec);
+    }
+
+    const std::wstring indexText = std::to_wstring(outputAudioIndex);
+    const std::wstring metaKey = L"-metadata:s:a:" + indexText;
+    const std::wstring votTitle = VotAudioTrackTitle(language);
+    args.push_back(metaKey);
+    args.push_back(L"language=" + LanguageMetadataCode(language));
+    args.push_back(metaKey);
+    args.push_back(L"title=" + votTitle);
+    // MP4 ignores stream `title` and displays `handler_name` in players.
+    args.push_back(metaKey);
+    args.push_back(L"handler_name=" + votTitle);
+    args.push_back(L"-disposition:a:" + indexText);
+    args.push_back(L"0");
+}
+
+std::vector<MediaAudioStreamInfo> ParseAudioStreamsFromFfmpegOutput(const std::wstring& ffmpegOutput) {
+    std::vector<MediaAudioStreamInfo> streams;
+    bool inAudioStream = false;
+    size_t pos = 0;
+    while (pos < ffmpegOutput.size()) {
+        size_t end = ffmpegOutput.find(L'\n', pos);
+        if (end == std::wstring::npos) {
+            end = ffmpegOutput.size();
+        }
+        const std::wstring line = ffmpegOutput.substr(pos, end - pos);
+        pos = end + 1;
+
+        if (line.find(L"Output #") != std::wstring::npos) {
+            break;
+        }
+        if (line.find(L"Stream #0:") != std::wstring::npos) {
+            const size_t audioPos = line.find(L": Audio:");
+            if (audioPos != std::wstring::npos) {
+                MediaAudioStreamInfo info;
+                info.audioIndex = streams.size();
+                info.language = ParseStreamLanguageFromLine(line, audioPos);
+                streams.push_back(std::move(info));
+                inAudioStream = true;
+            } else {
+                inAudioStream = false;
+            }
+            continue;
+        }
+        if (line.find(L"Chapter #") != std::wstring::npos || line.find(L"Input #") != std::wstring::npos) {
+            inAudioStream = false;
+            continue;
+        }
+        if (!inAudioStream || streams.empty()) {
+            continue;
+        }
+
+        const std::wstring trimmed = TrimWhitespace(line);
+        const size_t colon = trimmed.find(L':');
+        if (colon == std::wstring::npos) {
+            continue;
+        }
+        const std::wstring key = LowerCopy(TrimWhitespace(trimmed.substr(0, colon)));
+        const std::wstring value = TrimWhitespace(trimmed.substr(colon + 1));
+        if (key == L"title") {
+            streams.back().title = value;
+        } else if (key == L"handler_name") {
+            streams.back().handlerName = value;
+        }
+    }
+    return streams;
+}
+
+size_t CountAudioStreamsFromFfmpegOutput(const std::wstring& ffmpegOutput) {
+    return ParseAudioStreamsFromFfmpegOutput(ffmpegOutput).size();
+}
+
+std::wstring VotAudioTrackTitle(const std::wstring& language) {
+    return NativeLanguageDisplayName(SafeLanguageForFile(language)) + L" (VOT)";
+}
+
+std::vector<MediaAudioStreamInfo> ProbeMediaAudioStreams(
+    const std::filesystem::path& ffmpegExePath,
+    const std::filesystem::path& mediaPath,
+    HANDLE cancelEvent
+) {
+    ProcessRunOptions probe;
+    probe.executable = ffmpegExePath;
+    probe.arguments = {L"-hide_banner", L"-i", mediaPath.wstring()};
+    probe.timeoutMs = 15000;
+    probe.cancelEvent = cancelEvent;
+    const ProcessRunResult result = ProcessRunner::Run(probe);
+    const std::wstring combined = result.stderrText + L"\n" + result.stdoutText;
+    if (combined.find(L"Input #0") == std::wstring::npos) {
+        return {MediaAudioStreamInfo{0}};
+    }
+    return ParseAudioStreamsFromFfmpegOutput(combined);
+}
+
 std::vector<std::wstring> BuildVoiceOverAudioTrackArguments(
     const std::filesystem::path& mediaPath,
     const std::filesystem::path& translationAudioPath,
     const std::filesystem::path& outputVideoPath,
-    const std::wstring& language
+    const std::wstring& language,
+    const std::vector<MediaAudioStreamInfo>& existingAudioStreams
 ) {
-    return {
+    std::vector<std::wstring> args = {
         L"-y",
         L"-i",
         mediaPath.wstring(),
         L"-i",
         translationAudioPath.wstring(),
         L"-map",
-        L"0:v",
-        L"-map",
-        L"0:a?",
-        L"-map",
-        L"1:a",
-        L"-c:v",
-        L"copy",
-        L"-c:a",
-        VoiceOverAudioCodecForOutput(outputVideoPath),
-        L"-metadata:s:a:1",
-        L"language=" + LanguageMetadataCode(language),
-        L"-metadata:s:a:1",
-        L"title=VOT " + LanguageTitle(language),
-        outputVideoPath.wstring()
+        L"0:v"
     };
+    const size_t votOutputIndex = AppendPreservedAudioStreamMaps(args, existingAudioStreams, language);
+    args.push_back(L"-map");
+    args.push_back(L"1:a");
+    args.push_back(L"-c:v");
+    args.push_back(L"copy");
+    AppendVoiceOverAudioCodecAndMetadata(args, outputVideoPath, language, votOutputIndex);
+    args.push_back(outputVideoPath.wstring());
+    return args;
 }
 
 std::vector<std::wstring> BuildVoiceOverMixArguments(
     const std::filesystem::path& mediaPath,
     const std::filesystem::path& translationAudioPath,
     const std::filesystem::path& outputVideoPath,
-    int originalVolumePercent
+    int originalVolumePercent,
+    const std::wstring& language,
+    const std::vector<MediaAudioStreamInfo>& existingAudioStreams
 ) {
-    return {
+    std::vector<std::wstring> args = {
         L"-y",
         L"-i",
         mediaPath.wstring(),
         L"-i",
         translationAudioPath.wstring(),
         L"-filter_complex",
-        L"[0:a]volume=" + VolumeValue(originalVolumePercent) + L"[orig];[orig][1:a]amix=inputs=2:duration=first[a]",
+        L"[0:a:0]volume=" + VolumeValue(originalVolumePercent) + L"[orig];[orig][1:a]amix=inputs=2:duration=first[a]",
         L"-map",
-        L"0:v",
-        L"-map",
-        L"[a]",
-        L"-c:v",
-        L"copy",
-        L"-c:a",
-        VoiceOverAudioCodecForOutput(outputVideoPath),
-        outputVideoPath.wstring()
+        L"0:v"
     };
+    const size_t votOutputIndex = AppendPreservedAudioStreamMaps(args, existingAudioStreams, language);
+    args.push_back(L"-map");
+    args.push_back(L"[a]");
+    args.push_back(L"-c:v");
+    args.push_back(L"copy");
+    AppendVoiceOverAudioCodecAndMetadata(args, outputVideoPath, language, votOutputIndex);
+    args.push_back(outputVideoPath.wstring());
+    return args;
 }
 
 VoiceOverTranslationResult VoiceOverTranslationClient::Translate(
@@ -424,11 +584,30 @@ VoiceOverTranslationResult VoiceOverTranslationClient::Translate(
     std::filesystem::remove(paths.tempVideoPath, ec);
     ec.clear();
 
+    const std::vector<MediaAudioStreamInfo> existingAudioStreams = ProbeMediaAudioStreams(
+        request.ffmpegExePath,
+        request.mediaPath,
+        cancelEvent
+    );
+
     ProcessRunOptions ffmpeg;
     ffmpeg.executable = request.ffmpegExePath;
     ffmpeg.arguments = request.ffmpegMode == VoiceOverFfmpegMode::Mix
-        ? BuildVoiceOverMixArguments(request.mediaPath, paths.finalAudioPath, paths.tempVideoPath, request.originalVolumePercent)
-        : BuildVoiceOverAudioTrackArguments(request.mediaPath, paths.finalAudioPath, paths.tempVideoPath, request.targetLanguage);
+        ? BuildVoiceOverMixArguments(
+              request.mediaPath,
+              paths.finalAudioPath,
+              paths.tempVideoPath,
+              request.originalVolumePercent,
+              request.targetLanguage,
+              existingAudioStreams
+          )
+        : BuildVoiceOverAudioTrackArguments(
+              request.mediaPath,
+              paths.finalAudioPath,
+              paths.tempVideoPath,
+              request.targetLanguage,
+              existingAudioStreams
+          );
     ffmpeg.timeoutMs = INFINITE;
     ffmpeg.cancelEvent = cancelEvent;
 

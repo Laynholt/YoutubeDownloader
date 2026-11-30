@@ -29,6 +29,12 @@ enum class SubtitleFfmpegMode {
     BurnIn
 };
 
+enum class YoutubeAudioMode {
+    Original,
+    Dub,
+    Ask
+};
+
 std::wstring TranscriptionEngineToConfigValue(TranscriptionEngine engine);
 TranscriptionEngine TranscriptionEngineFromConfigValue(const std::wstring& value);
 std::wstring WhisperBackendToConfigValue(WhisperBackend backend);
@@ -37,6 +43,8 @@ std::wstring VoiceOverFfmpegModeToConfigValue(VoiceOverFfmpegMode mode);
 VoiceOverFfmpegMode VoiceOverFfmpegModeFromConfigValue(const std::wstring& value);
 std::wstring SubtitleFfmpegModeToConfigValue(SubtitleFfmpegMode mode);
 SubtitleFfmpegMode SubtitleFfmpegModeFromConfigValue(const std::wstring& value);
+std::wstring YoutubeAudioModeToConfigValue(YoutubeAudioMode mode);
+YoutubeAudioMode YoutubeAudioModeFromConfigValue(const std::wstring& value);
 std::wstring NormalizeCookieSource(const std::wstring& value);
 std::wstring NormalizeCookieBrowser(const std::wstring& value);
 bool IsSupportedCookieBrowser(const std::wstring& value);
@@ -67,6 +75,7 @@ struct AppConfig {
     int voiceOverOriginalVolumePercent = 25;
     VoiceOverFfmpegMode voiceOverFfmpegMode = VoiceOverFfmpegMode::Off;
     bool voiceOverLivelyVoice = false;
+    YoutubeAudioMode youtubeAudioMode = YoutubeAudioMode::Original;
     SubtitleFfmpegMode subtitleFfmpegMode = SubtitleFfmpegMode::Off;
     int maxParallelDownloads = 3;
     bool autoUpdateApp = true;

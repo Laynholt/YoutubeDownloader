@@ -129,6 +129,18 @@ SubtitleFfmpegMode SubtitleFfmpegModeFromJson(
     return SubtitleFfmpegModeFromConfigValue(Utf8ToWide(it->get<std::string>()));
 }
 
+YoutubeAudioMode YoutubeAudioModeFromJson(
+    const nlohmann::json& json,
+    const char* key,
+    YoutubeAudioMode fallback
+) {
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_string()) {
+        return fallback;
+    }
+    return YoutubeAudioModeFromConfigValue(Utf8ToWide(it->get<std::string>()));
+}
+
 std::wstring NormalizeVoiceOverLanguage(const std::wstring& value) {
     const std::wstring normalized = LowerAscii(value);
     static constexpr std::array<std::wstring_view, 2> kLanguages = {
@@ -272,6 +284,29 @@ SubtitleFfmpegMode SubtitleFfmpegModeFromConfigValue(const std::wstring& value) 
     return SubtitleFfmpegMode::Off;
 }
 
+std::wstring YoutubeAudioModeToConfigValue(YoutubeAudioMode mode) {
+    switch (mode) {
+    case YoutubeAudioMode::Dub:
+        return L"dub";
+    case YoutubeAudioMode::Ask:
+        return L"ask";
+    case YoutubeAudioMode::Original:
+    default:
+        return L"original";
+    }
+}
+
+YoutubeAudioMode YoutubeAudioModeFromConfigValue(const std::wstring& value) {
+    const std::wstring normalized = LowerAscii(value);
+    if (normalized == L"dub") {
+        return YoutubeAudioMode::Dub;
+    }
+    if (normalized == L"ask") {
+        return YoutubeAudioMode::Ask;
+    }
+    return YoutubeAudioMode::Original;
+}
+
 std::wstring NormalizeCookieSource(const std::wstring& value) {
     const std::wstring normalized = LowerAscii(value);
     return normalized == L"browser" || normalized == L"file" ? normalized : L"off";
@@ -351,6 +386,7 @@ AppConfig ConfigStore::Load(const AppPaths& paths) {
             100
         );
         config.voiceOverFfmpegMode = VoiceOverFfmpegModeFromJson(json, "voice_over_ffmpeg_mode", config.voiceOverFfmpegMode);
+        config.youtubeAudioMode = YoutubeAudioModeFromJson(json, "youtube_audio_mode", config.youtubeAudioMode);
         config.subtitleFfmpegMode = SubtitleFfmpegModeFromJson(json, "subtitle_ffmpeg_mode", config.subtitleFfmpegMode);
         config.maxParallelDownloads = IntFromJson(json, "max_parallel_downloads", config.maxParallelDownloads);
         config.maxParallelDownloads = std::clamp(config.maxParallelDownloads, 1, 10);
@@ -397,6 +433,7 @@ void ConfigStore::Save(const AppPaths& paths, const AppConfig& config) {
     json["voice_over_language"] = WideToUtf8(NormalizeVoiceOverLanguage(config.voiceOverLanguage));
     json["voice_over_original_volume_percent"] = std::clamp(config.voiceOverOriginalVolumePercent, 0, 100);
     json["voice_over_ffmpeg_mode"] = WideToUtf8(VoiceOverFfmpegModeToConfigValue(config.voiceOverFfmpegMode));
+    json["youtube_audio_mode"] = WideToUtf8(YoutubeAudioModeToConfigValue(config.youtubeAudioMode));
     json["subtitle_ffmpeg_mode"] = WideToUtf8(SubtitleFfmpegModeToConfigValue(config.subtitleFfmpegMode));
     json["max_parallel_downloads"] = config.maxParallelDownloads;
     json["auto_update_app"] = config.autoUpdateApp;

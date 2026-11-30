@@ -3032,6 +3032,9 @@ void Application::EnqueueCurrentUrl() {
         preview = m_preview;
     }
 
+    if (m_paths) {
+        m_ffmpeg = FfmpegManager::Resolve(*m_paths, m_config);
+    }
     const std::filesystem::path denoExe = DenoManager(*m_paths).Resolve(m_config).executable;
     auto makeRequest = [&](const std::wstring& itemUrl) {
         YtDlpDownloadRequest request;
@@ -3050,12 +3053,111 @@ void Application::EnqueueCurrentUrl() {
         return request;
     };
 
-    if (preview.isPlaylist && !preview.entries.empty()) {
+    const bool isPlaylist = preview.isPlaylist && !preview.entries.empty();
+    const bool audioOnly = m_config.quality == L"audio";
+    std::vector<AudioTrackChoice> singleVideoAudioTracks;
+    std::vector<std::vector<AudioTrackChoice>> playlistEntryAudioTracks;
+
+    if (m_config.youtubeAudioMode != YoutubeAudioMode::Original && !m_ffmpeg.available) {
+        if (m_logger) {
+            m_logger->Info(L"YouTube audio tracks mode requires FFmpeg; falling back to original track.");
+        }
+    } else if (m_config.youtubeAudioMode == YoutubeAudioMode::Dub) {
+        if (isPlaylist) {
+            playlistEntryAudioTracks.reserve(preview.entries.size());
+            for (const VideoPreview& entry : preview.entries) {
+                playlistEntryAudioTracks.push_back(ResolveAutomaticDubAudioTracks(entry, m_config.voiceOverLanguage));
+            }
+        } else {
+            singleVideoAudioTracks = ResolveAutomaticDubAudioTracks(preview, m_config.voiceOverLanguage);
+        }
+    } else if (m_config.youtubeAudioMode == YoutubeAudioMode::Ask) {
+        if (isPlaylist) {
+            const std::vector<PlaylistAudioTrackOption> options =
+                BuildPlaylistAudioTrackOptions(preview.entries, m_config.voiceOverLanguage);
+            if (!options.empty()) {
+                AudioTrackPickerSpec spec;
+                spec.windowTitle = Localization::UiText(L"dialog.audio_tracks_playlist_title_prefix") +
+                    std::to_wstring(preview.entries.size()) +
+                    Localization::UiText(L"dialog.audio_tracks_playlist_title_suffix");
+                spec.headerTitle = preview.title.empty() ? url : preview.title;
+                spec.subtitle = Localization::UiText(
+                    audioOnly ? L"dialog.audio_tracks_audio_only_hint" : L"dialog.audio_tracks_playlist_hint"
+                );
+                spec.footerNote = Localization::UiText(L"dialog.audio_tracks_playlist_fallback");
+                spec.radioMode = audioOnly;
+                spec.items.reserve(options.size());
+                for (const PlaylistAudioTrackOption& option : options) {
+                    AudioTrackPickerItem item;
+                    if (option.isOriginal) {
+                        item.label = Localization::UiText(L"dialog.audio_tracks_playlist_original");
+                    } else {
+                        item.label = NativeLanguageDisplayName(option.sampleLanguage);
+                        const std::wstring kindKey = AudioTrackKindDisplayKey(option.kind);
+                        if (!kindKey.empty()) {
+                            item.tag = Localization::UiText(kindKey);
+                        }
+                        item.countBadge = Localization::UiText(L"dialog.audio_tracks_count_in") +
+                            std::to_wstring(option.videoCount) +
+                            Localization::UiText(L"dialog.audio_tracks_count_of") +
+                            std::to_wstring(option.totalVideos);
+                    }
+                    spec.items.push_back(std::move(item));
+                }
+                std::vector<bool> selected = audioOnly
+                    ? std::vector<bool>(options.size(), false)
+                    : DefaultPlaylistTrackSelection(options, m_config.voiceOverLanguage);
+                if (audioOnly && !selected.empty()) {
+                    selected[0] = true;
+                }
+                if (!ShowAudioTracksDialog(m_window, m_instance, spec, selected)) {
+                    return;
+                }
+                playlistEntryAudioTracks.reserve(preview.entries.size());
+                for (const VideoPreview& entry : preview.entries) {
+                    playlistEntryAudioTracks.push_back(ResolvePlaylistEntryAudioTracks(entry, options, selected));
+                }
+            }
+        } else if (preview.audioTracks.size() >= 2) {
+            const std::vector<AudioTrackInfo> sortedTracks =
+                SortAudioTracksForDisplay(preview.audioTracks, m_config.voiceOverLanguage);
+            AudioTrackPickerSpec spec;
+            spec.windowTitle = Localization::UiText(L"dialog.audio_tracks_title");
+            spec.headerTitle = preview.title.empty() ? url : preview.title;
+            spec.subtitle = Localization::UiText(
+                audioOnly ? L"dialog.audio_tracks_audio_only_hint" : L"dialog.audio_tracks_select_hint"
+            );
+            spec.radioMode = audioOnly;
+            spec.items.reserve(sortedTracks.size());
+            for (const AudioTrackInfo& track : sortedTracks) {
+                AudioTrackPickerItem item;
+                item.label = NativeLanguageDisplayName(track.language);
+                const std::wstring kindKey = AudioTrackKindDisplayKey(track.kind);
+                if (!kindKey.empty()) {
+                    item.tag = Localization::UiText(kindKey);
+                }
+                spec.items.push_back(std::move(item));
+            }
+            std::vector<bool> selected =
+                DefaultSingleVideoTrackSelection(sortedTracks, m_config.voiceOverLanguage, audioOnly);
+            if (!ShowAudioTracksDialog(m_window, m_instance, spec, selected)) {
+                return;
+            }
+            singleVideoAudioTracks = BuildSingleVideoAudioTrackChoices(sortedTracks, selected);
+        }
+    }
+
+    if (isPlaylist) {
         size_t remaining = preview.entries.size();
-        for (const VideoPreview& entry : preview.entries) {
+        for (size_t i = 0; i < preview.entries.size(); ++i) {
+            const VideoPreview& entry = preview.entries[i];
             const std::wstring itemUrl = entry.webpageUrl.empty() ? url : entry.webpageUrl;
+            YtDlpDownloadRequest request = makeRequest(itemUrl);
+            if (i < playlistEntryAudioTracks.size()) {
+                request.audioTracks = std::move(playlistEntryAudioTracks[i]);
+            }
             m_downloadQueue->Enqueue(
-                makeRequest(itemUrl),
+                request,
                 entry.title.empty() ? itemUrl : entry.title,
                 entry.cachedThumbnailPath,
                 entry.durationSeconds
@@ -3068,8 +3170,10 @@ void Application::EnqueueCurrentUrl() {
         KillTimer(m_window, kStatusRestoreTimer);
         m_transientStatusActive = false;
     } else {
+        YtDlpDownloadRequest request = makeRequest(url);
+        request.audioTracks = std::move(singleVideoAudioTracks);
         m_downloadQueue->Enqueue(
-            makeRequest(url),
+            request,
             preview.title.empty() ? url : preview.title,
             preview.cachedThumbnailPath,
             preview.durationSeconds

@@ -4,6 +4,8 @@
 #include "AppPaths.h"
 #include "BrowserCookies.h"
 #include "Config.h"
+#include "Localization.h"
+#include "Logger.h"
 #include "ProcessRunner.h"
 #include "WinHttpClient.h"
 #include <gdiplus.h>
@@ -15,12 +17,15 @@
 #include <array>
 #include <cwchar>
 #include <cwctype>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 
 namespace {
 
@@ -50,32 +55,105 @@ std::wstring HeightSelector(const std::optional<int>& height) {
     return L"[height<=" + std::to_wstring(*height) + L"]";
 }
 
-std::wstring BuildFormatString(const std::wstring& quality, bool ffmpegAvailable, const std::wstring& container) {
+std::wstring BuildAudioTrackSelector(const AudioTrackChoice& track, const std::wstring& container, bool includeContainerExt) {
+    std::wstring base = L"bestaudio[language=" + track.language + L"]";
+    if (track.disambiguateKind) {
+        switch (track.kind) {
+        case AudioTrackKind::AutoDubbed:
+            base += L"[format_note*=dubbed-auto]";
+            break;
+        case AudioTrackKind::Dubbed:
+            base += L"[format_note!*=dubbed-auto][format_note!*=original][format_note!*=descriptive]";
+            break;
+        case AudioTrackKind::Descriptive:
+            base += L"[format_note*=descriptive]";
+            break;
+        case AudioTrackKind::Original:
+            base += L"[format_note*=original]";
+            break;
+        case AudioTrackKind::Other:
+        default:
+            break;
+        }
+    }
+    if (includeContainerExt) {
+        if (container == L"mp4") {
+            return L"(" + base + L"[ext=m4a]/" + base + L")";
+        }
+        if (container == L"webm") {
+            return L"(" + base + L"[ext=webm]/" + base + L")";
+        }
+    }
+    return base;
+}
+
+std::wstring QuoteShlexDouble(const std::wstring& value) {
+    std::wstring out = L"\"";
+    out.reserve(value.size() + 2);
+    for (wchar_t ch : value) {
+        if (ch == L'\\' || ch == L'"') {
+            out.push_back(L'\\');
+        }
+        out.push_back(ch);
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+std::wstring BuildFormatString(
+    const std::wstring& quality,
+    bool ffmpegAvailable,
+    const std::wstring& container,
+    const std::vector<AudioTrackChoice>& audioTracks
+) {
+    if (audioTracks.empty() || !ffmpegAvailable) {
+        if (quality == L"audio") {
+            return L"bestaudio/best";
+        }
+
+        const std::optional<int> height = HeightFromQuality(quality);
+        if (ffmpegAvailable) {
+            const std::wstring heightSelector = HeightSelector(height);
+            if (container == L"webm") {
+                return L"bestvideo" + heightSelector + L"[ext=webm]+bestaudio[ext=webm]/best" + heightSelector + L"[ext=webm]";
+            }
+            if (container == L"mp4") {
+                return L"bestvideo" + heightSelector + L"[ext=mp4]+bestaudio[ext=m4a]/best" + heightSelector + L"[ext=mp4]";
+            }
+            if (!height.has_value()) {
+                return L"bestvideo+bestaudio/best";
+            }
+            const std::wstring heightText = std::to_wstring(*height);
+            return L"bestvideo[height<=" + heightText + L"]+bestaudio/best[height<=" + heightText + L"]/best[height<=" + heightText + L"]";
+        }
+
+        if (!height.has_value()) {
+            return L"best";
+        }
+        const std::wstring heightText = std::to_wstring(*height);
+        return L"best[height<=" + heightText + L"]/best";
+    }
+
     if (quality == L"audio") {
-        return L"bestaudio/best";
+        return BuildAudioTrackSelector(audioTracks.front(), container, false) + L"/bestaudio/best";
     }
 
     const std::optional<int> height = HeightFromQuality(quality);
-    if (ffmpegAvailable) {
-        const std::wstring heightSelector = HeightSelector(height);
-        if (container == L"webm") {
-            return L"bestvideo" + heightSelector + L"[ext=webm]+bestaudio[ext=webm]/best" + heightSelector + L"[ext=webm]";
-        }
-        if (container == L"mp4") {
-            return L"bestvideo" + heightSelector + L"[ext=mp4]+bestaudio[ext=m4a]/best" + heightSelector + L"[ext=mp4]";
-        }
-        if (!height.has_value()) {
-            return L"bestvideo+bestaudio/best";
-        }
-        const std::wstring heightText = std::to_wstring(*height);
-        return L"bestvideo[height<=" + heightText + L"]+bestaudio/best[height<=" + heightText + L"]/best[height<=" + heightText + L"]";
+    const std::wstring heightSelector = HeightSelector(height);
+    std::wstring videoSelector = L"bestvideo" + heightSelector;
+    if (container == L"webm") {
+        videoSelector += L"[ext=webm]";
+    } else if (container == L"mp4") {
+        videoSelector += L"[ext=mp4]";
     }
 
-    if (!height.has_value()) {
-        return L"best";
+    std::wstring format = videoSelector;
+    for (const AudioTrackChoice& track : audioTracks) {
+        format += L"+";
+        format += BuildAudioTrackSelector(track, container, true);
     }
-    const std::wstring heightText = std::to_wstring(*height);
-    return L"best[height<=" + heightText + L"]/best";
+    format += L"/best";
+    return format;
 }
 
 bool IsForcedContainer(const std::wstring& container) {
@@ -366,6 +444,142 @@ void CheckPreviewCanceled(HANDLE cancelEvent) {
     }
 }
 
+std::optional<int> JsonOptionalInt(const nlohmann::json& json, const char* key) {
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_number_integer()) {
+        return std::nullopt;
+    }
+    return it->get<int>();
+}
+
+AudioTrackKind ClassifyFormatAudioTrackKind(const std::wstring& language, const std::wstring& formatNote) {
+    const std::wstring lowerLang = LowerCopy(language);
+    const std::wstring lowerNote = LowerCopy(formatNote);
+    if (lowerLang.ends_with(L"-desc") || lowerNote.find(L"descriptive") != std::wstring::npos) {
+        return AudioTrackKind::Descriptive;
+    }
+    if (lowerNote.find(L"original") != std::wstring::npos) {
+        return AudioTrackKind::Original;
+    }
+    if (lowerNote.find(L"dubbed-auto") != std::wstring::npos ||
+        lowerNote.find(L"auto-dubbed") != std::wstring::npos ||
+        lowerNote.find(L"auto dubbed") != std::wstring::npos) {
+        return AudioTrackKind::AutoDubbed;
+    }
+    if (lowerNote.find(L"dubbed") != std::wstring::npos) {
+        return AudioTrackKind::Dubbed;
+    }
+    return AudioTrackKind::Other;
+}
+
+std::vector<AudioTrackInfo> ParseAudioTracksFromFormats(const nlohmann::json& object) {
+    const auto formatsIt = object.find("formats");
+    if (formatsIt == object.end() || !formatsIt->is_array()) {
+        return {};
+    }
+
+    struct LanguageTrackBucket {
+        std::wstring language;
+        std::vector<std::pair<AudioTrackKind, int>> explicitKinds;
+        int otherMaxPref = std::numeric_limits<int>::min();
+        bool hasOther = false;
+    };
+
+    std::vector<LanguageTrackBucket> buckets;
+    auto findOrCreateBucket = [&](const std::wstring& language) -> LanguageTrackBucket& {
+        for (LanguageTrackBucket& bucket : buckets) {
+            if (bucket.language == language) {
+                return bucket;
+            }
+        }
+        buckets.push_back(LanguageTrackBucket{language});
+        return buckets.back();
+    };
+
+    for (const nlohmann::json& fmt : *formatsIt) {
+        if (!fmt.is_object()) {
+            continue;
+        }
+        const std::wstring vcodec = LowerCopy(JsonWide(fmt, "vcodec"));
+        const std::wstring acodec = LowerCopy(JsonWide(fmt, "acodec"));
+        if (vcodec != L"none" || acodec.empty() || acodec == L"none") {
+            continue;
+        }
+        const std::wstring language = JsonWide(fmt, "language");
+        if (language.empty()) {
+            continue;
+        }
+        const std::wstring formatNote = JsonWide(fmt, "format_note");
+        const int langPref = JsonOptionalInt(fmt, "language_preference").value_or(std::numeric_limits<int>::min());
+        const AudioTrackKind kind = ClassifyFormatAudioTrackKind(language, formatNote);
+
+        LanguageTrackBucket& bucket = findOrCreateBucket(language);
+        if (kind == AudioTrackKind::Other) {
+            bucket.hasOther = true;
+            bucket.otherMaxPref = std::max(bucket.otherMaxPref, langPref);
+        } else {
+            auto existing = std::find_if(
+                bucket.explicitKinds.begin(),
+                bucket.explicitKinds.end(),
+                [kind](const auto& entry) { return entry.first == kind; }
+            );
+            if (existing == bucket.explicitKinds.end()) {
+                bucket.explicitKinds.emplace_back(kind, langPref);
+            } else {
+                existing->second = std::max(existing->second, langPref);
+            }
+        }
+    }
+
+    struct CandidateTrack {
+        AudioTrackInfo info;
+        int maxPref = std::numeric_limits<int>::min();
+    };
+    std::vector<CandidateTrack> candidates;
+    for (const LanguageTrackBucket& bucket : buckets) {
+        if (!bucket.explicitKinds.empty()) {
+            // DASH formats (140-*, 251-*) omit "dubbed" from format_note while HLS siblings carry it;
+            // keep the explicit kind(s) and carry over any higher language_preference from DASH.
+            for (const auto& [kind, pref] : bucket.explicitKinds) {
+                const int effectivePref = bucket.explicitKinds.size() == 1 && bucket.hasOther
+                    ? std::max(pref, bucket.otherMaxPref)
+                    : pref;
+                candidates.push_back(CandidateTrack{{bucket.language, kind}, effectivePref});
+            }
+        } else if (bucket.hasOther) {
+            candidates.push_back(CandidateTrack{{bucket.language, AudioTrackKind::Other}, bucket.otherMaxPref});
+        }
+    }
+
+    const bool hasOriginal = std::any_of(
+        candidates.begin(),
+        candidates.end(),
+        [](const CandidateTrack& c) { return c.info.kind == AudioTrackKind::Original; }
+    );
+    if (!hasOriginal && !candidates.empty()) {
+        size_t bestIndex = candidates.size();
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].info.kind == AudioTrackKind::Descriptive) {
+                continue;
+            }
+            if (bestIndex == candidates.size() || candidates[i].maxPref > candidates[bestIndex].maxPref) {
+                bestIndex = i;
+            }
+        }
+        if (bestIndex == candidates.size()) {
+            bestIndex = 0;
+        }
+        candidates[bestIndex].info.kind = AudioTrackKind::Original;
+    }
+
+    std::vector<AudioTrackInfo> tracks;
+    tracks.reserve(candidates.size());
+    for (CandidateTrack& candidate : candidates) {
+        tracks.push_back(std::move(candidate.info));
+    }
+    return tracks;
+}
+
 VideoPreview ParsePreviewObject(const nlohmann::json& object) {
     VideoPreview preview;
     if (!object.is_object()) {
@@ -390,6 +604,7 @@ VideoPreview ParsePreviewObject(const nlohmann::json& object) {
         preview.webpageUrl = JsonWide(object, "url");
     }
     preview.isPlaylist = JsonWide(object, "_type") == L"playlist";
+    preview.audioTracks = ParseAudioTracksFromFormats(object);
 
     const auto entries = object.find("entries");
     if (entries != object.end() && entries->is_array()) {
@@ -487,6 +702,24 @@ std::vector<std::wstring> BuildMetadataArguments(
     return args;
 }
 
+YtDlpDownloadRequest RevalidateRequestFfmpeg(YtDlpDownloadRequest request, Logger* logger) {
+    if (!request.ffmpegAvailable || request.ffmpegExePath.empty()) {
+        return request;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(request.ffmpegExePath, ec)) {
+        request.ffmpegAvailable = false;
+        request.ffmpegExePath.clear();
+        if (!request.audioTracks.empty()) {
+            request.audioTracks.clear();
+            if (logger) {
+                logger->Info(L"FFmpeg is no longer available; downloading original audio track only.");
+            }
+        }
+    }
+    return request;
+}
+
 std::vector<std::wstring> BuildDownloadArguments(const YtDlpDownloadRequest& request, Logger* logger,
     const std::filesystem::path& mergeProgressFile, const std::filesystem::path& managedCookies) {
     std::vector<std::wstring> args;
@@ -498,7 +731,13 @@ std::vector<std::wstring> BuildDownloadArguments(const YtDlpDownloadRequest& req
     args.push_back(L"10");
 
     args.push_back(L"--format");
-    args.push_back(BuildFormatString(request.quality, request.ffmpegAvailable, request.container));
+    args.push_back(BuildFormatString(request.quality, request.ffmpegAvailable, request.container, request.audioTracks));
+
+    const bool hasCustomAudioTracks = request.ffmpegAvailable && !request.audioTracks.empty();
+    const bool multiStreamVideo = hasCustomAudioTracks && request.quality != L"audio" && request.audioTracks.size() > 1;
+    if (multiStreamVideo) {
+        args.push_back(L"--audio-multistreams");
+    }
 
     args.push_back(L"--output");
     args.push_back((request.outputDirectory / kOutputTemplate).wstring());
@@ -508,10 +747,31 @@ std::vector<std::wstring> BuildDownloadArguments(const YtDlpDownloadRequest& req
 
     args.push_back(L"--progress-template");
     args.push_back(L"postprocess:__YTDLP_POSTPROCESS__ status=%(progress.status)s postprocessor=%(progress.postprocessor)s duration=%(info.duration)s");
-    if (request.ffmpegAvailable && !mergeProgressFile.empty()) {
+    const bool emitTrackMetadata = hasCustomAudioTracks && request.quality != L"audio";
+    if (request.ffmpegAvailable && (!mergeProgressFile.empty() || emitTrackMetadata)) {
+        std::wstring mergerArgs;
+        if (!mergeProgressFile.empty()) {
+            mergerArgs = L"-progress \"" + mergeProgressFile.generic_wstring() + L"\" -stats_period 0.2";
+        }
+        if (emitTrackMetadata) {
+            for (size_t i = 0; i < request.audioTracks.size(); ++i) {
+                const AudioTrackChoice& track = request.audioTracks[i];
+                const std::wstring indexText = std::to_wstring(i);
+                if (!mergerArgs.empty()) {
+                    mergerArgs += L" ";
+                }
+                mergerArgs += L"-metadata:s:a:" + indexText + L" language=" + Iso639_2LanguageCode(track.language);
+                if (!track.title.empty()) {
+                    mergerArgs += L" -metadata:s:a:" + indexText + L" " + QuoteShlexDouble(L"title=" + track.title);
+                    // MP4 ignores stream `title` and displays `handler_name` in players.
+                    mergerArgs += L" -metadata:s:a:" + indexText + L" " + QuoteShlexDouble(L"handler_name=" + track.title);
+                }
+                mergerArgs += L" -disposition:a:" + indexText + (i == 0 ? L" default" : L" 0");
+            }
+        }
         args.push_back(L"--postprocessor-args");
         // yt-dlp parses this argument with shlex, independently of Windows command-line quoting.
-        args.push_back(L"Merger+ffmpeg_o:-progress \"" + mergeProgressFile.generic_wstring() + L"\" -stats_period 0.2");
+        args.push_back(L"Merger+ffmpeg_o:" + mergerArgs);
     }
 
     AppendJsRuntimeArguments(args, request.denoExePath);
@@ -905,4 +1165,486 @@ std::filesystem::path YtDlpClient::CacheThumbnail(const VideoPreview& preview, H
     }
     CheckPreviewCanceled(cancelEvent);
     throw std::runtime_error(error);
+}
+
+namespace {
+
+int AudioTrackKindRank(AudioTrackKind kind) {
+    switch (kind) {
+    case AudioTrackKind::Original:
+        return 0;
+    case AudioTrackKind::Dubbed:
+        return 1;
+    case AudioTrackKind::AutoDubbed:
+        return 2;
+    case AudioTrackKind::Other:
+        return 3;
+    case AudioTrackKind::Descriptive:
+        return 4;
+    }
+    return 5;
+}
+
+bool HasDuplicateLanguage(const std::vector<AudioTrackInfo>& tracks, const std::wstring& language) {
+    size_t count = 0;
+    for (const AudioTrackInfo& track : tracks) {
+        if (track.language == language && ++count > 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AudioTrackChoice MakeTrackChoice(const AudioTrackInfo& track, const std::vector<AudioTrackInfo>& videoTracks) {
+    AudioTrackChoice choice;
+    choice.language = track.language;
+    choice.kind = track.kind;
+    choice.title = FormatAudioTrackMetadataTitle(track);
+    choice.disambiguateKind = HasDuplicateLanguage(videoTracks, track.language);
+    return choice;
+}
+
+std::wstring StripDescSuffix(const std::wstring& language) {
+    const std::wstring lower = LowerCopy(language);
+    if (lower.size() > 5 && lower.ends_with(L"-desc")) {
+        return language.substr(0, language.size() - 5);
+    }
+    return language;
+}
+
+bool IsSelectableDubForLanguage(const AudioTrackInfo& track, const std::wstring& mySubtag) {
+    return !mySubtag.empty() &&
+        track.kind != AudioTrackKind::Original &&
+        track.kind != AudioTrackKind::Descriptive &&
+        PrimaryLanguageSubtag(track.language) == mySubtag;
+}
+
+} // namespace
+
+std::wstring AudioTrackKindToConfigValue(AudioTrackKind kind) {
+    switch (kind) {
+    case AudioTrackKind::Original:
+        return L"original";
+    case AudioTrackKind::Dubbed:
+        return L"dubbed";
+    case AudioTrackKind::AutoDubbed:
+        return L"auto_dubbed";
+    case AudioTrackKind::Descriptive:
+        return L"descriptive";
+    case AudioTrackKind::Other:
+    default:
+        return L"other";
+    }
+}
+
+AudioTrackKind AudioTrackKindFromConfigValue(const std::wstring& value) {
+    const std::wstring normalized = LowerCopy(value);
+    if (normalized == L"original") {
+        return AudioTrackKind::Original;
+    }
+    if (normalized == L"dubbed") {
+        return AudioTrackKind::Dubbed;
+    }
+    if (normalized == L"auto_dubbed") {
+        return AudioTrackKind::AutoDubbed;
+    }
+    if (normalized == L"descriptive") {
+        return AudioTrackKind::Descriptive;
+    }
+    return AudioTrackKind::Other;
+}
+
+std::wstring PrimaryLanguageSubtag(const std::wstring& language) {
+    const size_t sep = language.find_first_of(L"-_");
+    return LowerCopy(sep == std::wstring::npos ? language : language.substr(0, sep));
+}
+
+std::wstring Iso639_2LanguageCode(const std::wstring& language) {
+    const std::wstring subtag = PrimaryLanguageSubtag(language);
+    if (subtag.empty()) {
+        return L"und";
+    }
+    static constexpr std::array<std::pair<std::wstring_view, std::wstring_view>, 62> kTable = {{
+        {L"ru", L"rus"}, {L"rus", L"rus"},
+        {L"en", L"eng"}, {L"eng", L"eng"},
+        {L"de", L"deu"}, {L"ger", L"deu"}, {L"deu", L"deu"},
+        {L"es", L"spa"}, {L"fr", L"fra"}, {L"pt", L"por"}, {L"it", L"ita"},
+        {L"ja", L"jpn"}, {L"ko", L"kor"}, {L"zh", L"zho"}, {L"ar", L"ara"},
+        {L"hi", L"hin"}, {L"tr", L"tur"}, {L"pl", L"pol"}, {L"uk", L"ukr"},
+        {L"nl", L"nld"}, {L"sv", L"swe"}, {L"cs", L"ces"}, {L"ro", L"ron"},
+        {L"hu", L"hun"}, {L"el", L"ell"}, {L"he", L"heb"}, {L"iw", L"heb"},
+        {L"id", L"ind"}, {L"vi", L"vie"}, {L"th", L"tha"}, {L"bn", L"ben"},
+        {L"ta", L"tam"}, {L"te", L"tel"}, {L"ml", L"mal"}, {L"mr", L"mar"},
+        {L"pa", L"pan"}, {L"ur", L"urd"}, {L"fa", L"fas"}, {L"uz", L"uzb"},
+        {L"kk", L"kaz"}, {L"az", L"aze"}, {L"ka", L"kat"}, {L"hy", L"hye"},
+        {L"fi", L"fin"}, {L"no", L"nor"}, {L"nb", L"nob"}, {L"da", L"dan"},
+        {L"bg", L"bul"}, {L"sr", L"srp"}, {L"hr", L"hrv"}, {L"sk", L"slk"},
+        {L"sl", L"slv"}, {L"lt", L"lit"}, {L"lv", L"lav"}, {L"et", L"est"},
+        {L"ms", L"msa"}, {L"tl", L"tgl"}, {L"sw", L"swa"}, {L"af", L"afr"},
+        {L"ca", L"cat"}, {L"eu", L"eus"}, {L"gl", L"glg"}
+    }};
+    for (const auto& [code, iso2] : kTable) {
+        if (subtag == code) {
+            return std::wstring(iso2);
+        }
+    }
+    return subtag;
+}
+
+std::wstring NativeLanguageDisplayName(const std::wstring& language) {
+    const std::wstring cleaned = StripDescSuffix(language);
+    if (cleaned.empty()) {
+        return language;
+    }
+
+    auto queryLocale = [](const std::wstring& localeName) -> std::wstring {
+        wchar_t buffer[128] = {};
+        const int length = GetLocaleInfoEx(
+            localeName.c_str(),
+            LOCALE_SNATIVELANGUAGENAME,
+            buffer,
+            static_cast<int>(std::size(buffer))
+        );
+        if (length <= 1) {
+            return {};
+        }
+        std::wstring name(buffer, static_cast<size_t>(length - 1));
+        if (!name.empty()) {
+            CharUpperBuffW(name.data(), 1);
+        }
+        return name;
+    };
+
+    if (std::wstring name = queryLocale(cleaned); !name.empty()) {
+        return name;
+    }
+    const std::wstring primary = PrimaryLanguageSubtag(cleaned);
+    if (!primary.empty() && primary != LowerCopy(cleaned)) {
+        if (std::wstring name = queryLocale(primary); !name.empty()) {
+            return name;
+        }
+    }
+    return cleaned;
+}
+
+std::wstring AudioTrackKindDisplayKey(AudioTrackKind kind) {
+    switch (kind) {
+    case AudioTrackKind::Original:
+        return L"audio_track.original";
+    case AudioTrackKind::Dubbed:
+        return L"audio_track.dubbed";
+    case AudioTrackKind::AutoDubbed:
+        return L"audio_track.auto_dubbed";
+    case AudioTrackKind::Descriptive:
+        return L"audio_track.descriptive";
+    case AudioTrackKind::Other:
+    default:
+        return {};
+    }
+}
+
+std::wstring FormatAudioTrackMetadataTitle(const AudioTrackInfo& track) {
+    const std::wstring languageName = NativeLanguageDisplayName(track.language);
+    const std::wstring kindKey = AudioTrackKindDisplayKey(track.kind);
+    if (kindKey.empty()) {
+        return languageName;
+    }
+    return languageName + L" (" + Localization::UiText(kindKey) + L")";
+}
+
+std::vector<AudioTrackInfo> SortAudioTracksForDisplay(
+    const std::vector<AudioTrackInfo>& tracks,
+    const std::wstring& myLanguage
+) {
+    const std::wstring mySubtag = PrimaryLanguageSubtag(myLanguage);
+    std::vector<AudioTrackInfo> sorted = tracks;
+    std::stable_sort(sorted.begin(), sorted.end(), [&](const AudioTrackInfo& a, const AudioTrackInfo& b) {
+        auto group = [&](const AudioTrackInfo& t) -> int {
+            if (t.kind == AudioTrackKind::Original) {
+                return 0;
+            }
+            if (IsSelectableDubForLanguage(t, mySubtag)) {
+                return 1;
+            }
+            return 2;
+        };
+        const int ga = group(a);
+        const int gb = group(b);
+        if (ga != gb) {
+            return ga < gb;
+        }
+        if (ga == 1) {
+            const int ra = AudioTrackKindRank(a.kind);
+            const int rb = AudioTrackKindRank(b.kind);
+            if (ra != rb) {
+                return ra < rb;
+            }
+        }
+        const std::wstring na = LowerCopy(NativeLanguageDisplayName(a.language));
+        const std::wstring nb = LowerCopy(NativeLanguageDisplayName(b.language));
+        if (na != nb) {
+            return na < nb;
+        }
+        const int ra = AudioTrackKindRank(a.kind);
+        const int rb = AudioTrackKindRank(b.kind);
+        if (ra != rb) {
+            return ra < rb;
+        }
+        return LowerCopy(a.language) < LowerCopy(b.language);
+    });
+    return sorted;
+}
+
+std::vector<AudioTrackChoice> ResolveAutomaticDubAudioTracks(
+    const VideoPreview& preview,
+    const std::wstring& myLanguage
+) {
+    if (preview.audioTracks.size() < 2) {
+        return {};
+    }
+    const std::wstring mySubtag = PrimaryLanguageSubtag(myLanguage);
+    if (mySubtag.empty()) {
+        return {};
+    }
+
+    const AudioTrackInfo* bestDub = nullptr;
+    for (const AudioTrackInfo& track : preview.audioTracks) {
+        if (!IsSelectableDubForLanguage(track, mySubtag)) {
+            continue;
+        }
+        if (!bestDub || AudioTrackKindRank(track.kind) < AudioTrackKindRank(bestDub->kind)) {
+            bestDub = &track;
+        }
+    }
+    if (!bestDub) {
+        return {};
+    }
+    return {MakeTrackChoice(*bestDub, preview.audioTracks)};
+}
+
+std::vector<bool> DefaultSingleVideoTrackSelection(
+    const std::vector<AudioTrackInfo>& sortedTracks,
+    const std::wstring& myLanguage,
+    bool audioOnly
+) {
+    std::vector<bool> selected(sortedTracks.size(), false);
+    if (sortedTracks.empty()) {
+        return selected;
+    }
+    if (audioOnly) {
+        selected[0] = true;
+        return selected;
+    }
+
+    const std::wstring mySubtag = PrimaryLanguageSubtag(myLanguage);
+    bool selectedOriginal = false;
+    size_t bestDubIndex = sortedTracks.size();
+    for (size_t i = 0; i < sortedTracks.size(); ++i) {
+        if (sortedTracks[i].kind == AudioTrackKind::Original && !selectedOriginal) {
+            selected[i] = true;
+            selectedOriginal = true;
+        } else if (IsSelectableDubForLanguage(sortedTracks[i], mySubtag)) {
+            if (bestDubIndex == sortedTracks.size() ||
+                AudioTrackKindRank(sortedTracks[i].kind) < AudioTrackKindRank(sortedTracks[bestDubIndex].kind)) {
+                bestDubIndex = i;
+            }
+        }
+    }
+    if (bestDubIndex < sortedTracks.size()) {
+        selected[bestDubIndex] = true;
+    }
+    if (!selectedOriginal && bestDubIndex == sortedTracks.size()) {
+        selected[0] = true;
+    }
+    return selected;
+}
+
+std::vector<AudioTrackChoice> BuildSingleVideoAudioTrackChoices(
+    const std::vector<AudioTrackInfo>& sortedTracks,
+    const std::vector<bool>& selected
+) {
+    std::vector<AudioTrackChoice> choices;
+    const size_t count = std::min(sortedTracks.size(), selected.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (selected[i]) {
+            choices.push_back(MakeTrackChoice(sortedTracks[i], sortedTracks));
+        }
+    }
+    if (choices.size() == 1 && choices.front().kind == AudioTrackKind::Original) {
+        return {};
+    }
+    return choices;
+}
+
+std::vector<PlaylistAudioTrackOption> BuildPlaylistAudioTrackOptions(
+    const std::vector<VideoPreview>& entries,
+    const std::wstring& myLanguage
+) {
+    const bool anyMultiTrack = std::any_of(
+        entries.begin(),
+        entries.end(),
+        [](const VideoPreview& entry) { return entry.audioTracks.size() >= 2; }
+    );
+    if (!anyMultiTrack) {
+        return {};
+    }
+
+    std::vector<PlaylistAudioTrackOption> options;
+    options.push_back(PlaylistAudioTrackOption{
+        true,
+        L"",
+        AudioTrackKind::Original,
+        L"",
+        entries.size(),
+        entries.size()
+    });
+
+    using GroupKey = std::pair<std::wstring, AudioTrackKind>;
+    std::map<GroupKey, PlaylistAudioTrackOption> grouped;
+    for (const VideoPreview& entry : entries) {
+        if (entry.audioTracks.size() < 2) {
+            continue;
+        }
+        std::set<GroupKey> seenInEntry;
+        for (const AudioTrackInfo& track : entry.audioTracks) {
+            if (track.kind == AudioTrackKind::Original) {
+                continue;
+            }
+            const std::wstring subtag = PrimaryLanguageSubtag(track.language);
+            if (subtag.empty()) {
+                continue;
+            }
+            const GroupKey key{subtag, track.kind};
+            if (!seenInEntry.insert(key).second) {
+                continue;
+            }
+            auto it = grouped.find(key);
+            if (it == grouped.end()) {
+                grouped.emplace(key, PlaylistAudioTrackOption{
+                    false,
+                    subtag,
+                    track.kind,
+                    track.language,
+                    1,
+                    entries.size()
+                });
+            } else {
+                ++it->second.videoCount;
+            }
+        }
+    }
+
+    std::vector<PlaylistAudioTrackOption> dubOptions;
+    dubOptions.reserve(grouped.size());
+    for (auto& [key, option] : grouped) {
+        dubOptions.push_back(std::move(option));
+    }
+
+    const std::wstring mySubtag = PrimaryLanguageSubtag(myLanguage);
+    std::stable_sort(dubOptions.begin(), dubOptions.end(), [&](const PlaylistAudioTrackOption& a, const PlaylistAudioTrackOption& b) {
+        const bool aMine = !mySubtag.empty() && a.primaryLanguage == mySubtag && a.kind != AudioTrackKind::Descriptive;
+        const bool bMine = !mySubtag.empty() && b.primaryLanguage == mySubtag && b.kind != AudioTrackKind::Descriptive;
+        if (aMine != bMine) {
+            return aMine;
+        }
+        if (aMine && bMine) {
+            const int ra = AudioTrackKindRank(a.kind);
+            const int rb = AudioTrackKindRank(b.kind);
+            if (ra != rb) {
+                return ra < rb;
+            }
+        }
+        const std::wstring na = LowerCopy(NativeLanguageDisplayName(a.sampleLanguage));
+        const std::wstring nb = LowerCopy(NativeLanguageDisplayName(b.sampleLanguage));
+        if (na != nb) {
+            return na < nb;
+        }
+        const int ra = AudioTrackKindRank(a.kind);
+        const int rb = AudioTrackKindRank(b.kind);
+        if (ra != rb) {
+            return ra < rb;
+        }
+        return a.primaryLanguage < b.primaryLanguage;
+    });
+
+    for (PlaylistAudioTrackOption& option : dubOptions) {
+        options.push_back(std::move(option));
+    }
+    return options;
+}
+
+std::vector<bool> DefaultPlaylistTrackSelection(
+    const std::vector<PlaylistAudioTrackOption>& options,
+    const std::wstring& myLanguage
+) {
+    std::vector<bool> selected(options.size(), false);
+    if (options.empty()) {
+        return selected;
+    }
+
+    const std::wstring mySubtag = PrimaryLanguageSubtag(myLanguage);
+    size_t bestDubIndex = options.size();
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (options[i].isOriginal) {
+            selected[i] = true;
+        } else if (!mySubtag.empty() &&
+                   options[i].primaryLanguage == mySubtag &&
+                   options[i].kind != AudioTrackKind::Descriptive) {
+            if (bestDubIndex == options.size() ||
+                AudioTrackKindRank(options[i].kind) < AudioTrackKindRank(options[bestDubIndex].kind)) {
+                bestDubIndex = i;
+            }
+        }
+    }
+    if (bestDubIndex < options.size()) {
+        selected[bestDubIndex] = true;
+    }
+    return selected;
+}
+
+std::vector<AudioTrackChoice> ResolvePlaylistEntryAudioTracks(
+    const VideoPreview& entry,
+    const std::vector<PlaylistAudioTrackOption>& options,
+    const std::vector<bool>& selected
+) {
+    if (entry.audioTracks.size() < 2) {
+        return {};
+    }
+
+    std::vector<AudioTrackChoice> choices;
+    const size_t count = std::min(options.size(), selected.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (!selected[i]) {
+            continue;
+        }
+        const PlaylistAudioTrackOption& option = options[i];
+        if (option.isOriginal) {
+            for (const AudioTrackInfo& track : entry.audioTracks) {
+                if (track.kind == AudioTrackKind::Original) {
+                    const AudioTrackChoice choice = MakeTrackChoice(track, entry.audioTracks);
+                    if (std::ranges::find(choices, choice) == choices.end()) {
+                        choices.push_back(choice);
+                    }
+                    break;
+                }
+            }
+        } else {
+            for (const AudioTrackInfo& track : entry.audioTracks) {
+                if (track.kind != AudioTrackKind::Original &&
+                    track.kind == option.kind &&
+                    PrimaryLanguageSubtag(track.language) == option.primaryLanguage) {
+                    const AudioTrackChoice choice = MakeTrackChoice(track, entry.audioTracks);
+                    if (std::ranges::find(choices, choice) == choices.end()) {
+                        choices.push_back(choice);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (choices.empty() || (choices.size() == 1 && choices.front().kind == AudioTrackKind::Original)) {
+        return {};
+    }
+    return choices;
 }
