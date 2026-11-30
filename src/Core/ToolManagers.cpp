@@ -1427,14 +1427,6 @@ bool ShouldInstallAppUpdate(const ReleaseAssetInfo& latest) {
            CompareVersions(YTD_APP_VERSION_WIDE, latest.version) < 0;
 }
 
-std::wstring BuildAppUpdatePromptMessage(const ReleaseAssetInfo& release) {
-    return
-        L"tools.new_version_available" + release.version +
-        L"tools.current_version" YTD_APP_VERSION_WIDE
-        L"tools.download_and_install_the_update_now"
-        L"tools.the_application_will_close_and_restart";
-}
-
 ToolInstallStatus YtDlpManager::Status() const {
     ToolInstallStatus status;
     status.executable = m_paths.ytDlpExePath();

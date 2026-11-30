@@ -144,7 +144,6 @@ VotExeStatus Install(
 bool ShouldInstallYtDlpUpdate(const ToolInstallStatus& current, const ReleaseAssetInfo& latest);
 bool ValidateYtDlpExecutableVersion(const std::filesystem::path& executable, const std::wstring& expectedVersion);
 bool ShouldInstallAppUpdate(const ReleaseAssetInfo& latest);
-std::wstring BuildAppUpdatePromptMessage(const ReleaseAssetInfo& release);
 
 class YtDlpManager {
 public:

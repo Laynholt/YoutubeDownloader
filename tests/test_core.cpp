@@ -1809,16 +1809,6 @@ void TestAppUpdateDecision() {
     Require(!ShouldInstallAppUpdate(latest), "missing app asset should not trigger update");
 }
 
-void TestAppUpdatePromptMessage() {
-    ReleaseAssetInfo release;
-    release.version = L"9.8.7";
-
-    const std::wstring message = Localization().Text(BuildAppUpdatePromptMessage(release));
-    Require(message.find(L"Доступна новая версия: 9.8.7") != std::wstring::npos, "new version missing from update prompt");
-    Require(message.find(L"Текущая версия: " YTD_APP_VERSION_WIDE) != std::wstring::npos, "current version missing from update prompt");
-    Require(message.find(L"закрыто и запущено заново") != std::wstring::npos, "restart warning missing from update prompt");
-}
-
 void TestAppUpdateLocalSha256SumsCreation() {
     const fs::path root = MakeTempRoot(L"YoutubeDownloaderTests_AppSha256Sums");
     const AppPaths paths(root);
@@ -3987,6 +3977,21 @@ void TestManagedBrowserCookieArguments() {
     Require(std::ranges::find(manual, request.cookiesPath.wstring()) != manual.end(), "manual cookie file must remain usable");
 }
 
+void TestParseLogLine() {
+    const LogLineParts info = ParseLogLine(L"[2026-11-29T21:53:55] [INFO] Application started", true);
+    Require(info.time == L"21:53:55" && info.level == L"INFO", "log entry must split time and level");
+    Require(info.message == L"Application started" && !info.error, "INFO entry must not be an error");
+
+    const LogLineParts error = ParseLogLine(L"[2026-11-29T21:54:58] [ERROR] Preview failed", false);
+    Require(error.error && error.message == L"Preview failed", "ERROR entry must be an error");
+
+    const LogLineParts continuation = ParseLogLine(L"  yt-dlp: sign in to confirm", true);
+    Require(continuation.time.empty() && continuation.level.empty(), "continuation line has no time or level");
+    Require(continuation.error && continuation.message == L"  yt-dlp: sign in to confirm", "continuation keeps the entry's level");
+    Require(!ParseLogLine(L"[not a log entry", false).error, "malformed line is a plain continuation");
+    Require(ParseLogLine(L"[x]y [INFO] z", false).level.empty(), "brackets without a space are not an entry");
+}
+
 void TestLogMultiSelection() {
     const std::vector<std::wstring> lines = {L"zero", L"one", L"two", L"three", L"four"};
     LogSelection selected;
@@ -4664,7 +4669,6 @@ int main(int argc, char** argv) {
     TestYtDlpUpdateDecision();
     TestYtDlpExecutableVersionValidation();
     TestAppUpdateDecision();
-    TestAppUpdatePromptMessage();
     TestAppUpdateLocalSha256SumsCreation();
     TestFfmpegResolutionPrecedence();
     TestFfmpegUserPathAndExtractedTreeResolution();
@@ -4710,6 +4714,7 @@ int main(int argc, char** argv) {
     TestDownloadQueueClearQueuedOnlyRemovesWaitingTasks();
     TestDownloadQueueClearFinishedKeepsQueuedTasks();
     TestDownloadQueueDownloadedBytesDoNotMoveBackward();
+    TestParseLogLine();
     TestLogMultiSelection();
     TestStableDownloadStatistics();
     TestDownloadProgressAnimation();

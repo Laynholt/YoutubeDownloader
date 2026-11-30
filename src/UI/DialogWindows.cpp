@@ -193,6 +193,8 @@ enum DialogCommand {
     IdLivelyVoice = 168,
     IdYandexSignOut = 169,
     IdTextInput = 170,
+    IdLogFilterAll = 171,
+    IdLogFilterErrors = 172,
     IdWhisperModelBase = 300,
     IdVotCandidateBase = 500
 };
@@ -224,7 +226,11 @@ struct LogLineLayout {
 
 struct LogViewState {
     std::wstring text;
-    std::vector<std::wstring> lines;
+    std::vector<std::wstring> allLines;
+    std::vector<LogLineParts> allParts;
+    bool errorsOnly = false;
+    std::vector<std::wstring> lines;  // the visible lines: all of them or only errors
+    std::vector<LogLineParts> parts;
     std::vector<LogLineLayout> layouts;
     int layoutWidth = 0;
     int scrollY = 0;
@@ -276,6 +282,12 @@ struct CookieBrowserOption {
     std::filesystem::path executable;
 };
 
+enum class MessageTone {
+    Default,
+    Warning,
+    Success
+};
+
 struct DialogState {
     Logger* logger = nullptr;
     DialogType type = DialogType::Info;
@@ -288,7 +300,9 @@ struct DialogState {
     std::wstring subtitle;
     std::wstring message;
     wchar_t iconGlyph = 0;  // 0: picked from the dialog type
-    bool warningTone = false;
+    MessageTone tone = MessageTone::Default;
+    std::wstring currentVersion;  // non-empty: version cards instead of the message text
+    std::wstring newVersion;
     std::wstring primaryButtonText;
     std::wstring cancelButtonText;
     const AppPaths* paths = nullptr;
@@ -1491,6 +1505,7 @@ LRESULT CALLBACK LogViewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 LRESULT CALLBACK LogCopyMenuProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK SettingsComboMenuProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 HWND CreateLogView(HWND parent, HINSTANCE instance, const std::wstring& text);
+void ApplyLogFilter(LogViewState* state);
 LRESULT CALLBACK ScrollTextProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
 HWND CreateDarkButton(HWND parent, HINSTANCE instance, const wchar_t* text, int id, bool primary, bool onCard = true) {
@@ -2032,7 +2047,20 @@ void LayoutProgressDialog(DialogState* state, int width, int height) {
     }
 }
 
+constexpr int kLogFilterAllWidth = 118;
+constexpr int kLogFilterErrorsWidth = 136;
+constexpr int kLogFilterWidth = kLogFilterAllWidth + 8 + kLogFilterErrorsWidth + 12;
+
 void LayoutLogsDialog(DialogState* state, int width, int height) {
+    HWND filterAll = GetDlgItem(state->window, IdLogFilterAll);
+    HWND filterErrors = GetDlgItem(state->window, IdLogFilterErrors);
+    if (filterErrors) {
+        MoveWindow(filterErrors, width - 24 - kLogFilterErrorsWidth, 30, kLogFilterErrorsWidth, 32, TRUE);
+    }
+    if (filterAll) {
+        MoveWindow(filterAll, width - 24 - kLogFilterErrorsWidth - 8 - kLogFilterAllWidth, 30, kLogFilterAllWidth, 32, TRUE);
+    }
+
     const int panelRight = width - kDialogPanelInset;
     const int panelBottom = height - kDialogPanelInset;
     const int buttonY = panelBottom - kDialogButtonInset - kDialogButtonHeight;
@@ -2482,17 +2510,57 @@ constexpr int kMessageTextLeft = 80;
 
 void DrawMessageIcon(const DialogState* state, HDC dc) {
     const bool error = state->type == DialogType::Error;
-    const bool warning = !error && state->warningTone;
-    const Gdiplus::Color fill = error ? Gdiplus::Color(255, 56, 37, 41) : warning ? Gdiplus::Color(255, 58, 46, 24) : Gdiplus::Color(255, 31, 51, 80);
-    const Gdiplus::Color border = error ? Gdiplus::Color(255, 122, 58, 66) : warning ? Gdiplus::Color(255, 120, 92, 40) : Gdiplus::Color(255, 45, 74, 112);
-    const COLORREF glyphColor = error ? RGB(255, 190, 198) : warning ? RGB(240, 200, 120) : RGB(140, 188, 240);
-    const wchar_t glyph = state->iconGlyph ? state->iconGlyph : (error || warning ? L'\xE7BA' : L'\xE946');  // Warning : Info
+    const bool warning = !error && state->tone == MessageTone::Warning;
+    const bool success = !error && state->tone == MessageTone::Success;
+    const Gdiplus::Color fill = error ? Gdiplus::Color(255, 56, 37, 41) : warning ? Gdiplus::Color(255, 58, 46, 24)
+        : success ? Gdiplus::Color(255, 31, 58, 42) : Gdiplus::Color(255, 31, 51, 80);
+    const Gdiplus::Color border = error ? Gdiplus::Color(255, 122, 58, 66) : warning ? Gdiplus::Color(255, 120, 92, 40)
+        : success ? Gdiplus::Color(255, 47, 102, 68) : Gdiplus::Color(255, 45, 74, 112);
+    const COLORREF glyphColor = error ? RGB(255, 190, 198) : warning ? RGB(240, 200, 120)
+        : success ? RGB(143, 217, 168) : RGB(140, 188, 240);
+    const wchar_t glyph = state->iconGlyph ? state->iconGlyph
+        : error || warning ? L'\xE7BA' : success ? L'\xE930' : L'\xE946';  // Warning : Completed : Info
 
     const RECT box = {24, 26, 66, 68};
     DrawRoundedPanel(dc, box, fill, border, 10);
     HFONT iconFont = CreateIconFont(-20);
     DrawIconGlyph(dc, box, glyph, glyphColor, iconFont);
     DeleteObject(iconFont);
+}
+
+constexpr int kVersionCardsTop = 92;
+constexpr int kVersionCardHeight = 64;
+
+void DrawVersionCard(HDC dc, const RECT& card, const std::wstring& label, const std::wstring& version, COLORREF versionColor, bool highlight) {
+    DrawRoundedPanel(dc, card, Gdiplus::Color(255, 25, 25, 28),
+        highlight ? Gdiplus::Color(255, 45, 74, 112) : Gdiplus::Color(255, 44, 44, 49), 8);
+    HFONT labelFont = CreateUiFont(-12, FW_NORMAL);
+    HFONT versionFont = CreateUiFont(-22, FW_SEMIBOLD);
+    DrawTextBlock(dc, label, {card.left + 14, card.top + 8, card.right - 14, card.top + 26}, RGB(124, 124, 132), labelFont,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextBlock(dc, version, {card.left + 14, card.top + 26, card.right - 14, card.bottom - 6}, versionColor, versionFont,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DeleteObject(labelFont);
+    DeleteObject(versionFont);
+}
+
+void DrawVersionCards(const DialogState* state, HDC dc, const RECT& client) {
+    const int top = kVersionCardsTop;
+    const int bottom = top + kVersionCardHeight;
+    if (state->newVersion.empty()) {
+        DrawVersionCard(dc, {24, top, client.right - 24, bottom}, L"dialog.version", state->currentVersion, kTextColor, false);
+        return;
+    }
+    const int middle = client.right / 2;
+    DrawVersionCard(dc, {24, top, middle - 18, bottom}, L"dialog.version_current", state->currentVersion, kMutedTextColor, false);
+    DrawVersionCard(dc, {middle + 18, top, client.right - 24, bottom}, L"dialog.version_new", state->newVersion, RGB(140, 188, 240), true);
+    HFONT iconFont = CreateIconFont(-14);
+    DrawIconGlyph(dc, {middle - 18, top, middle + 18, bottom}, L'\xE72A', RGB(124, 124, 132), iconFont);  // Forward
+    DeleteObject(iconFont);
+}
+
+int VersionDialogClientHeight() {
+    return kVersionCardsTop + kVersionCardHeight + 22 + kDialogButtonHeight + kDialogButtonInset + kDialogPanelInset;
 }
 
 void DrawMessageDialog(DialogState* state, HDC dc, const RECT& client) {
@@ -2516,6 +2584,9 @@ void DrawMessageDialog(DialogState* state, HDC dc, const RECT& client) {
     DrawTextBlock(dc, subtitle, subtitleRect, kMutedTextColor, textFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (state->inputResult) {
         UiRenderer::DrawInputFrame(dc, MessageInputFrameRect(client.right, client.bottom), kCookieInputColor);
+    }
+    if (!state->currentVersion.empty()) {
+        DrawVersionCards(state, dc, client);
     }
 
     DeleteObject(titleFont);
@@ -2879,15 +2950,15 @@ void DrawProgressDialog(DialogState* state, HDC dc, const RECT& client) {
 }
 
 void DrawLogsDialog(DialogState* state, HDC dc, const RECT& client) {
-    UNREFERENCED_PARAMETER(state);
     DrawDialogBackground(dc, client);
 
     HFONT titleFont = CreateUiFont(-18, FW_SEMIBOLD);
     HFONT textFont = CreateUiFont(-14, FW_NORMAL);
 
-    RECT titleRect = {24, 28, client.right - 24, 58};
+    DrawMessageIcon(state, dc);
+    RECT titleRect = {kMessageTextLeft, 24, client.right - 24 - kLogFilterWidth, 50};
     DrawTextBlock(dc, L"app.logs", titleRect, kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT subtitleRect = {24, 56, client.right - 24, 78};
+    RECT subtitleRect = {kMessageTextLeft, 50, client.right - 24 - kLogFilterWidth, 72};
     DrawTextBlock(
         dc,
         L"dialog.select_the_needed_lines_or_copy_the_whole_current_log",
@@ -3353,7 +3424,7 @@ void DrawSettingsDialog(DialogState* state, HDC dc, const RECT& client) {
 }
 
 void CreateMessageControls(DialogState* state) {
-    if (state->type != DialogType::AffectedFiles) {
+    if (state->type != DialogType::AffectedFiles && state->currentVersion.empty()) {
         state->scrollText = CreateScrollText(state->window, state->instance, state->message, state->type == DialogType::Error);
     }
     if (state->type == DialogType::Confirmation || state->type == DialogType::AffectedFiles) {
@@ -3372,14 +3443,26 @@ void CreateMessageControls(DialogState* state) {
         HWND updateButton = CreateDarkButton(state->window, state->instance, L"dialog.check_for_update", IdCheckUpdates, false, false);
         AddDialogTooltip(state, updateButton, L"dialog.checks_for_a_new_application_version");
     }
-    HWND copyButton = CreateDarkButton(state->window, state->instance, L"dialog.copy", IdCopy, false, false);
+    if (state->currentVersion.empty()) {
+        HWND copyButton = CreateDarkButton(state->window, state->instance, L"dialog.copy", IdCopy, false, false);
+        AddDialogTooltip(state, copyButton, L"dialog.copies_this_window_text_to_the_clipboard");
+    }
     HWND okButton = CreateDarkButton(state->window, state->instance, L"OK", IdOk, true, false);
-    AddDialogTooltip(state, copyButton, L"dialog.copies_this_window_text_to_the_clipboard");
     AddDialogTooltip(state, okButton, L"dialog.closes_the_window");
 }
 
 void CreateLogsControls(DialogState* state) {
     state->logView = CreateLogView(state->window, state->instance, state->message);
+    if (const auto* view = reinterpret_cast<LogViewState*>(GetWindowLongPtrW(state->logView, GWLP_USERDATA))) {
+        const auto entries = std::ranges::count_if(view->allParts, [](const LogLineParts& part) { return !part.level.empty(); });
+        const auto errors = std::ranges::count_if(view->allParts, [](const LogLineParts& part) { return part.level == L"ERROR"; });
+        const std::wstring allText = L"dialog.log_filter_all · " + std::to_wstring(entries);
+        const std::wstring errorsText = L"dialog.log_filter_errors · " + std::to_wstring(errors);
+        HWND all = CreateDarkButton(state->window, state->instance, allText.c_str(), IdLogFilterAll, true, false);
+        HWND onlyErrors = CreateDarkButton(state->window, state->instance, errorsText.c_str(), IdLogFilterErrors, false, false);
+        AddDialogTooltip(state, all, L"dialog.shows_every_log_entry");
+        AddDialogTooltip(state, onlyErrors, L"dialog.shows_only_errors");
+    }
     HWND copyButton = CreateDarkButton(state->window, state->instance, L"dialog.copy_all", IdCopy, false, false);
     HWND okButton = CreateDarkButton(state->window, state->instance, L"app.close", IdOk, true, false);
     AddDialogTooltip(state, copyButton, L"dialog.copies_the_whole_current_log_to_the_clipboard");
@@ -4818,6 +4901,17 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             case IdCopy:
                 CopyTextToClipboard(window, state->message);
                 return 0;
+            case IdLogFilterAll:
+            case IdLogFilterErrors:
+                if (auto* view = state->logView
+                        ? reinterpret_cast<LogViewState*>(GetWindowLongPtrW(state->logView, GWLP_USERDATA)) : nullptr) {
+                    view->errorsOnly = LOWORD(wParam) == IdLogFilterErrors;
+                    ApplyLogFilter(view);
+                    SetDarkButtonState(window, IdLogFilterAll, !view->errorsOnly);
+                    SetDarkButtonState(window, IdLogFilterErrors, view->errorsOnly);
+                    InvalidateRect(state->logView, nullptr, FALSE);
+                }
+                return 0;
             case IdCheckUpdates:
                 if (!state->paths) {
                     ShowErrorDialog(window, state->instance, L"dialog.updates", L"dialog.application_path_is_unavailable");
@@ -5474,8 +5568,33 @@ std::vector<std::wstring> SplitLogLines(const std::wstring& text) {
     return lines;
 }
 
+constexpr int kLogTimeWidth = 62;
+constexpr int kLogLevelLeft = 68;
+constexpr int kLogLevelWidth = 48;
+constexpr int kLogMessageLeft = 128;
+
+void ApplyLogFilter(LogViewState* state) {
+    state->lines.clear();
+    state->parts.clear();
+    for (size_t index = 0; index < state->allLines.size(); ++index) {
+        if (!state->errorsOnly || state->allParts[index].error) {
+            state->lines.push_back(state->allLines[index]);
+            state->parts.push_back(state->allParts[index]);
+        }
+    }
+    if (state->lines.empty()) {
+        state->lines.push_back({});
+        state->parts.push_back({{}, {}, L"dialog.no_errors_in_the_log", false});
+    }
+    state->layouts.clear();
+    state->layoutWidth = 0;
+    state->scrollY = 0;
+    state->selection = {};
+}
+
 void RebuildLogLayout(HDC dc, HFONT font, LogViewState* state, const RECT& client) {
     const int textWidth = std::max(40, static_cast<int>(client.right - client.left) - 42);
+    const int messageWidth = std::max(40, textWidth - kLogMessageLeft);
     if (state->layoutWidth == textWidth && state->layouts.size() == state->lines.size()) {
         ClampScroll(nullptr, state, GetScrollVisibleEnd(client));
         return;
@@ -5483,8 +5602,8 @@ void RebuildLogLayout(HDC dc, HFONT font, LogViewState* state, const RECT& clien
     int y = kScrollTextTopPadding;
     state->layouts.clear();
     state->layouts.reserve(state->lines.size());
-    for (const std::wstring& line : state->lines) {
-        const int textHeight = std::max(18, MeasureTextHeight(dc, font, line.empty() ? L" " : line, textWidth));
+    for (const LogLineParts& part : state->parts) {
+        const int textHeight = std::max(18, MeasureTextHeight(dc, font, part.message.empty() ? L" " : part.message, messageWidth));
         LogLineLayout layout;
         layout.rect = {0, y, textWidth, y + textHeight + 8};
         state->layouts.push_back(layout);
@@ -5549,7 +5668,13 @@ void ShowLogCopyMenu(HWND owner, HINSTANCE instance, POINT screenPoint, const st
 HWND CreateLogView(HWND parent, HINSTANCE instance, const std::wstring& text) {
     auto* state = new LogViewState{};
     state->text = text;
-    state->lines = SplitLogLines(text);
+    state->allLines = SplitLogLines(text);
+    bool previousError = false;
+    for (const std::wstring& line : state->allLines) {
+        state->allParts.push_back(ParseLogLine(line, previousError));
+        previousError = state->allParts.back().error;
+    }
+    ApplyLogFilter(state);
 
     HWND view = CreateWindowExW(
         0,
@@ -5899,6 +6024,7 @@ LRESULT CALLBACK LogViewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                 UiRenderer::DrawInputFrame(dc, client);
 
                 HFONT font = CreateUiFont(-13, FW_NORMAL);
+                HFONT levelFont = CreateUiFont(-11, FW_SEMIBOLD);
                 RebuildLogLayout(dc, font, state, client);
 
                 HRGN clip = CreateRectRgn(
@@ -5925,33 +6051,50 @@ LRESULT CALLBACK LogViewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     if (visualRect.bottom < client.top || visualRect.top > client.bottom) {
                         continue;
                     }
-                    if (state->selection.rows.contains(static_cast<int>(index))) {
+                    const LogLineParts& part = state->parts[index];
+                    const bool selected = state->selection.rows.contains(static_cast<int>(index));
+                    if (selected || part.error) {
                         Gdiplus::Graphics graphics(dc);
                         graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                        RECT selected = {visualRect.left - 6, visualRect.top - 2, visualRect.right + 2, visualRect.bottom - 4};
+                        RECT row = {visualRect.left - 6, visualRect.top - 2, visualRect.right + 2, visualRect.bottom - 4};
                         Gdiplus::GraphicsPath path;
-                        AddRoundedRect(path, selected, 5);
-                        Gdiplus::SolidBrush fill(Gdiplus::Color(255, 48, 48, 54));
+                        AddRoundedRect(path, row, 5);
+                        Gdiplus::SolidBrush fill(selected ? Gdiplus::Color(255, 48, 48, 54) : Gdiplus::Color(255, 36, 26, 28));
                         graphics.FillPath(&fill, &path);
                     }
 
+                    const int lineTop = visualRect.top;
+                    if (!part.time.empty()) {
+                        DrawTextBlock(dc, part.time, {visualRect.left, lineTop, visualRect.left + kLogTimeWidth, lineTop + 18},
+                            RGB(124, 124, 132), font, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    }
+                    if (!part.level.empty()) {
+                        const RECT pill = {visualRect.left + kLogLevelLeft, lineTop + 1,
+                            visualRect.left + kLogLevelLeft + kLogLevelWidth, lineTop + 18};
+                        DrawRoundedPanel(dc, pill,
+                            part.error ? Gdiplus::Color(255, 56, 37, 41) : Gdiplus::Color(255, 38, 38, 42),
+                            part.error ? Gdiplus::Color(255, 56, 37, 41) : Gdiplus::Color(255, 38, 38, 42), 5);
+                        DrawTextBlock(dc, part.level, pill, part.error ? RGB(255, 190, 198) : kMutedTextColor, levelFont,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
                     RECT textRect = {
-                        visualRect.left,
+                        visualRect.left + kLogMessageLeft,
                         visualRect.top,
                         visualRect.right,
                         visualRect.bottom - 6
                     };
                     DrawTextBlock(
                         dc,
-                        state->lines[index],
+                        part.message,
                         textRect,
-                        kTextColor,
+                        part.error ? RGB(255, 190, 198) : kTextColor,
                         font,
                         DT_LEFT | DT_WORDBREAK
                     );
                 }
                 SelectClipRgn(dc, nullptr);
                 DeleteObject(clip);
+                DeleteObject(levelFont);
 
                 if (state->contentHeight > GetScrollVisibleEnd(client)) {
                     Gdiplus::Graphics graphics(dc);
@@ -5996,22 +6139,31 @@ LRESULT CALLBACK LogViewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-bool ShowConfirmationDialog(
-    HWND owner,
-    HINSTANCE instance,
-    const std::wstring& title,
-    const std::wstring& message
-) {
+// newVersion empty: "you're up to date"; otherwise asks to install it and returns the answer.
+bool ShowAppVersionDialog(HWND owner, HINSTANCE instance, const std::wstring& newVersion) {
     auto* state = new DialogState{};
-    state->type = DialogType::Confirmation;
     state->instance = instance;
     state->owner = owner;
-    state->title = title;
-    state->message = message;
-    state->iconGlyph = L'\xE896';  // Download: the only caller offers an app update
+    state->currentVersion = YTD_APP_VERSION_WIDE;
+    state->newVersion = newVersion;
+    if (newVersion.empty()) {
+        state->type = DialogType::Info;
+        state->tone = MessageTone::Success;
+        state->title = L"dialog.no_updates";
+        state->subtitle = L"dialog.latest_version_installed";
+    } else {
+        state->type = DialogType::Confirmation;
+        state->iconGlyph = L'\xE896';  // Download
+        state->title = L"dialog.update_available";
+        state->subtitle = L"tools.the_application_will_close_and_restart";
+        state->primaryButtonText = L"dialog.update";
+    }
     bool confirmed = false;
     state->savedResult = &confirmed;
-    ShowModal(state, 560, 360);
+
+    RECT frame = {0, 0, 520, VersionDialogClientHeight()};
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    ShowModal(state, frame.right - frame.left, frame.bottom - frame.top);
     return confirmed;
 }
 
@@ -6045,7 +6197,7 @@ bool ShowToolReadinessDialog(HWND owner, HINSTANCE instance, ToolReadinessIssue 
     state->owner = owner;
     state->title = content.title;
     state->subtitle = L"dialog.a_tool_required_for_this_action_is_missing";
-    state->warningTone = true;
+    state->tone = MessageTone::Warning;
     state->message = content.message;
     state->primaryButtonText = content.openToolsText;
     state->cancelButtonText = content.cancelText;
@@ -6091,6 +6243,7 @@ void ShowLogsDialog(HWND owner, HINSTANCE instance, const std::wstring& logText)
     state->instance = instance;
     state->owner = owner;
     state->title = L"app.logs";
+    state->iconGlyph = L'\xE8FD';  // BulletedList
     state->message = logText.empty() ? L"dialog.log_is_empty" : logText;
     ShowModal(state, 860, 560);
 }
@@ -6336,22 +6489,12 @@ bool OfferAppUpdate(HWND owner, HINSTANCE instance, const AppPaths& paths, const
 
     if (!ShouldInstallAppUpdate(release)) {
         if (notifyWhenCurrent) {
-            ShowInfoDialog(
-                owner,
-                instance,
-                L"dialog.updates",
-                L"dialog.current_version_installed" YTD_APP_VERSION_WIDE
-            );
+            ShowAppVersionDialog(owner, instance, {});
         }
         return false;
     }
 
-    if (!ShowConfirmationDialog(
-            owner,
-            instance,
-            L"dialog.update_available",
-            BuildAppUpdatePromptMessage(release)
-        )) {
+    if (!ShowAppVersionDialog(owner, instance, release.version)) {
         return false;
     }
 

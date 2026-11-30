@@ -94,6 +94,13 @@ struct LogSelection {
 };
 void SelectLogRow(LogSelection& selection, int row, int count, bool control, bool shift, bool contextMenu = false);
 std::wstring SelectedLogText(const std::vector<std::wstring>& lines, const LogSelection& selection);
+struct LogLineParts {
+    std::wstring time;   // HH:MM:SS; empty on a continuation line
+    std::wstring level;  // INFO, ERROR; empty on a continuation line
+    std::wstring message;
+    bool error = false;  // continuation lines inherit it from the entry above
+};
+LogLineParts ParseLogLine(const std::wstring& line, bool previousError);
 double PingPongProgressPhase(std::uint64_t elapsedMs, std::uint64_t periodMs);
 struct DownloadTaskSnapshot;
 struct DownloadStatistics {

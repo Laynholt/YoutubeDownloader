@@ -188,6 +188,25 @@ std::wstring SelectedLogText(const std::vector<std::wstring>& lines, const LogSe
     return text;
 }
 
+LogLineParts ParseLogLine(const std::wstring& line, bool previousError) {
+    // Logger writes "[2026-11-29T21:53:55] [INFO] message".
+    const size_t stampEnd = line.find(L']');
+    const size_t levelEnd = stampEnd == std::wstring::npos ? std::wstring::npos : line.find(L']', stampEnd + 1);
+    if (line.starts_with(L'[') && levelEnd != std::wstring::npos &&
+        line.compare(stampEnd + 1, 2, L" [") == 0 && levelEnd > stampEnd + 3) {
+        LogLineParts parts;
+        const std::wstring stamp = line.substr(1, stampEnd - 1);
+        const size_t timeStart = stamp.find(L'T');
+        parts.time = timeStart == std::wstring::npos ? stamp : stamp.substr(timeStart + 1);
+        parts.level = line.substr(stampEnd + 3, levelEnd - stampEnd - 3);
+        const size_t messageStart = line.find_first_not_of(L' ', levelEnd + 1);
+        parts.message = messageStart == std::wstring::npos ? std::wstring{} : line.substr(messageStart);
+        parts.error = parts.level == L"ERROR";
+        return parts;
+    }
+    return {{}, {}, line, previousError};
+}
+
 std::vector<QueueTaskActionItem> BuildQueueTaskActions(const QueueTaskActionInput& input) {
     if (input.postProcessingBusy) {
         return {
