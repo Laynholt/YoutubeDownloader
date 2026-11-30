@@ -127,6 +127,10 @@ bool IsLoginProgress(ProgressMode mode) {
     return mode == ProgressMode::CookieLogin || mode == ProgressMode::YandexLogin;
 }
 
+constexpr int kProgressCardTop = 92;
+constexpr int kProgressCardHeight = 64;
+constexpr int kProgressClientHeight = 262;
+
 enum class SettingsSection {
     Downloads,
     Transcription,
@@ -195,6 +199,8 @@ enum DialogCommand {
     IdTextInput = 170,
     IdLogFilterAll = 171,
     IdLogFilterErrors = 172,
+    IdToolPath = 173,
+    IdWhisperModelPath = 174,
     IdWhisperModelBase = 300,
     IdVotCandidateBase = 500
 };
@@ -243,8 +249,9 @@ struct LogViewState {
 
 struct LogCopyMenuState {
     HWND owner = nullptr;
-    std::wstring text;
-    bool hot = false;
+    std::vector<UiRenderer::PopupMenuItem> items;  // ids are 1-based indexes into texts
+    std::vector<std::wstring> texts;               // what each item copies; empty: item disabled
+    UINT hot = 0;
 };
 
 enum class SettingsComboTarget {
@@ -285,7 +292,8 @@ struct CookieBrowserOption {
 enum class MessageTone {
     Default,
     Warning,
-    Success
+    Success,
+    Error
 };
 
 struct DialogState {
@@ -303,6 +311,12 @@ struct DialogState {
     MessageTone tone = MessageTone::Default;
     std::wstring currentVersion;  // non-empty: version cards instead of the message text
     std::wstring newVersion;
+    // Tool dialogs: status read at Show time; the dialog closes after any change.
+    bool toolReady = false;
+    std::wstring toolVersion;
+    std::filesystem::path toolPath;
+    std::filesystem::path whisperModelPath;  // empty: no model
+    std::wstring whisperBackendText;
     std::wstring primaryButtonText;
     std::wstring cancelButtonText;
     const AppPaths* paths = nullptr;
@@ -314,7 +328,6 @@ struct DialogState {
     bool settingsScrollbarDragging = false;
     int settingsScrollbarDragStartY = 0;
     int settingsScrollbarDragStartScrollY = 0;
-    int whisperStatusScrollY = 0;
     bool ytDlpDetailsExpanded = false;
     bool ffmpegDetailsExpanded = false;
     bool whisperDetailsExpanded = false;
@@ -324,7 +337,7 @@ struct DialogState {
     std::uint64_t progressDownloaded = 0;
     std::uint64_t progressTotal = 0;
     HWND tooltip = nullptr;
-    HFONT settingsEditFont = nullptr;
+    HFONT editFont = nullptr;
     std::vector<HWND> tooltips;
     std::vector<DialogTooltipState> tooltipStates;
     HANDLE cancelEvent = nullptr;
@@ -571,7 +584,6 @@ bool ClampSettingsScroll(DialogState* state, int width, int height) {
 
 bool IsRegularFile(const std::filesystem::path& path);
 std::filesystem::path ResolveDialogWhisperModelPath(const DialogState* state);
-std::wstring WrapPathText(std::wstring text, size_t maxLine);
 RECT GetScrollbarThumb(const RECT& client, int contentHeight, int scrollY);
 
 RECT SettingsScrollbarRect(const DialogState* state, int width, int height) {
@@ -614,55 +626,6 @@ void InvalidateSettingsCards(DialogState* state) {
 bool RectInside(const RECT& inner, const RECT& outer) {
     return inner.left >= outer.left && inner.right <= outer.right &&
         inner.top >= outer.top && inner.bottom <= outer.bottom;
-}
-
-RECT WhisperStatusCardRect(const RECT& client) {
-    return {24, 78, client.right - 24, client.bottom - 86};
-}
-
-RECT WhisperPathViewportRect(const RECT& statusCard) {
-    return {statusCard.left + 18, statusCard.top + 54, statusCard.right - 18, statusCard.bottom - 42};
-}
-
-int WrappedLineCount(const std::wstring& text) {
-    return 1 + static_cast<int>(std::count(text.begin(), text.end(), L'\n'));
-}
-
-std::wstring WrappedPathForStatus(const std::filesystem::path& path) {
-    return path.empty() ? L"-" : WrapPathText(path.wstring(), 76);
-}
-
-int WhisperPathBlockHeight(const std::filesystem::path& path) {
-    return 22 + std::max(24, WrappedLineCount(WrappedPathForStatus(path)) * 22);
-}
-
-int WhisperPathContentHeight(const std::filesystem::path& executable, const std::filesystem::path& model) {
-    return WhisperPathBlockHeight(executable) + 12 + WhisperPathBlockHeight(model);
-}
-
-int WhisperStatusMaxScroll(const DialogState* state, const RECT& client) {
-    if (!state || state->type != DialogType::Whisper) {
-        return 0;
-    }
-    const ToolInstallStatus status = state->paths && state->config
-        ? WhisperManager::Resolve(*state->paths, *state->config)
-        : ToolInstallStatus{};
-    const std::filesystem::path modelPath = ResolveDialogWhisperModelPath(state);
-    const std::filesystem::path model = IsRegularFile(modelPath) ? modelPath : std::filesystem::path{};
-    const RECT viewport = WhisperPathViewportRect(WhisperStatusCardRect(client));
-    return std::max(0, WhisperPathContentHeight(status.executable, model) - static_cast<int>(viewport.bottom - viewport.top));
-}
-
-RECT WhisperScrollbarThumb(const RECT& viewport, int contentHeight, int scrollY) {
-    RECT local = {0, 0, viewport.right - viewport.left, viewport.bottom - viewport.top};
-    RECT thumb = GetScrollbarThumb(local, contentHeight, scrollY);
-    OffsetRect(&thumb, viewport.left, viewport.top);
-    return thumb;
-}
-
-RECT PaddedRect(RECT rect, int padding) {
-    InflateRect(&rect, padding, padding);
-    return rect;
 }
 
 RECT SettingsParallelValueRect(const DialogState* state, int width, int height) {
@@ -969,10 +932,10 @@ HWND CreateSettingsEdit(DialogState* state, int id, const std::wstring& text) {
         nullptr
     );
     if (edit) {
-        if (!state->settingsEditFont) {
-            state->settingsEditFont = CreateUiFont(-16, FW_NORMAL);
+        if (!state->editFont) {
+            state->editFont = CreateUiFont(-16, FW_NORMAL);
         }
-        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(state->settingsEditFont), TRUE);
+        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(state->editFont), TRUE);
         SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(10, 10));
     }
     return edit;
@@ -1268,14 +1231,6 @@ std::wstring FfmpegDialogTitle(const FfmpegStatus& status) {
     return status.available ? L"dialog.ffmpeg_selected" : L"dialog.ffmpeg_not_found";
 }
 
-std::wstring FfmpegDialogMessage(const FfmpegStatus& status) {
-    if (status.available) {
-        return L"dialog.ffmpeg_found_and_will_be_used_to_merge_video_audio_track" +
-            status.ffmpegExe.wstring();
-    }
-    return L"dialog.ffmpeg_not_found_without_it_the_application_can_download";
-}
-
 std::wstring WhisperDialogTitle(const ToolInstallStatus& status, bool modelReady) {
     if (status.installed && modelReady) {
         return L"dialog.whisper_cpp_ready";
@@ -1286,38 +1241,12 @@ std::wstring WhisperDialogTitle(const ToolInstallStatus& status, bool modelReady
     return L"dialog.whisper_cpp_not_found";
 }
 
-std::wstring WhisperDialogMessage(const ToolInstallStatus& status, const std::filesystem::path& modelPath, bool modelReady) {
-    std::wstring message = status.installed
-        ? L"dialog.whisper_cli_exe_found_and_can_be_used_for_local_transcri"
-        : L"dialog.whisper_cpp_is_required_for_local_transcription_without";
-    message += L"\n\nwhisper-cli.exe:\n";
-    message += status.executable.empty() ? L"-" : status.executable.wstring();
-    message += L"dialog.model";
-    message += modelReady ? modelPath.wstring() : L"dialog.not_found_you_can_download_the_recommended_model";
-    return message;
-}
-
 std::wstring VotDialogTitle(const VotExeStatus& status) {
     return status.available ? L"dialog.vot_helper_ready" : L"dialog.vot_helper_not_found";
 }
 
-std::wstring VotDialogMessage(const VotExeStatus& status) {
-    if (status.available) {
-        return L"dialog.vot_helper_exe_found_and_will_be_used_for_translation_an" +
-            status.executable.wstring();
-    }
-    return L"dialog.vot_helper_exe_is_required_for_voice_over_translation_an";
-}
-
 std::wstring DenoDialogTitle(const ToolInstallStatus& status) {
     return status.installed ? L"dialog.deno_ready" : L"dialog.deno_not_installed";
-}
-
-std::wstring DenoDialogMessage(const ToolInstallStatus& status) {
-    if (status.installed) {
-        return L"dialog.deno_exe_is_used_for_signed_in_downloads" + status.executable.wstring();
-    }
-    return L"dialog.deno_exe_is_required_for_signed_in_downloads";
 }
 
 bool ApplySelectedDenoPath(HWND owner, HINSTANCE instance, AppConfig& config, const std::filesystem::path& folder) {
@@ -1805,8 +1734,7 @@ void RunModal(HWND owner, HWND window) {
         DialogState* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         RelayDialogTooltipMessage(state, message);
         if (state &&
-            (state->type == DialogType::Whisper ||
-                (state->type == DialogType::Settings && state->settingsSection == SettingsSection::Tools)) &&
+            state->type == DialogType::Settings && state->settingsSection == SettingsSection::Tools &&
             message.message == WM_MOUSEWHEEL) {
             SendMessageW(window, WM_MOUSEWHEEL, message.wParam, message.lParam);
             continue;
@@ -1822,7 +1750,9 @@ void RunModal(HWND owner, HWND window) {
 
 void ShowModal(DialogState* state, int width, int height) {
     if (state->type == DialogType::Progress) {
-        height = std::max(height, 320);
+        RECT frame = {0, 0, width, kProgressClientHeight};
+        AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+        height = frame.bottom - frame.top;
     }
     RegisterDialogClasses(state->instance);
 
@@ -1907,20 +1837,22 @@ void LayoutMessageDialog(DialogState* state, int width, int height) {
     }
 }
 
+constexpr int kToolCardTop = 92;
+constexpr int kToolCardHeight = 72;
+constexpr int kWhisperCardHeight = 146;
+constexpr COLORREF kToolCardFill = RGB(25, 25, 28);
+
+int TextWidth(HDC dc, const std::wstring& text, HFONT font) {
+    const std::wstring shown = Localization::UiText(text);
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, shown.c_str(), static_cast<int>(shown.size()), &size);
+    SelectObject(dc, oldFont);
+    return size.cx;
+}
+
 void LayoutFfmpegDialog(DialogState* state, int width, int height) {
-    const int panelLeft = kDialogPanelInset;
-    const int panelRight = width - kDialogPanelInset;
-    const int panelBottom = height - kDialogPanelInset;
-    const int buttonY = panelBottom - kDialogButtonInset - kDialogButtonHeight;
-    const int buttonLeft = panelLeft + kDialogButtonInset;
-    const int availableWidth = panelRight - panelLeft - (kDialogButtonInset * 2);
-    const std::vector<int> ids = state->type == DialogType::Whisper
-        ? std::vector<int>{IdInstall, IdWhisperDownloadModel, IdChooseFolder, IdSkip}
-        : (state->type == DialogType::Vot
-            ? std::vector<int>{IdInstall, IdChooseFolder, IdSkip}
-            : std::vector<int>{IdInstall, IdChooseFolder, IdSkip});
-    const int buttonWidth = (availableWidth - (kDialogButtonGap * static_cast<int>(ids.size() - 1))) /
-        static_cast<int>(ids.size());
+    const int buttonY = height - kDialogPanelInset - kDialogButtonInset - kDialogButtonHeight;
     if (state->type == DialogType::Whisper && state->config) {
         const bool cudaAvailable = IsWhisperCudaCandidateAvailable();
         const WhisperBackend installBackend = SelectWhisperInstallBackend(state->config->whisperBackend, cudaAvailable);
@@ -1935,24 +1867,37 @@ void LayoutFfmpegDialog(DialogState* state, int width, int height) {
             cpuStatus.installed,
             cudaStatus.installed
         );
-        HWND install = GetDlgItem(state->window, IdInstall);
-        if (install) {
-            const std::wstring installText = Localization::UiText(WhisperInstallButtonText(
-                state->config->whisperBackend,
-                cudaAvailable,
-                installTargetInstalled
-            ));
-            SetWindowTextW(install, installText.c_str());
-        }
+        SetDarkButtonState(state->window, IdInstall, true,
+            WhisperInstallButtonText(state->config->whisperBackend, cudaAvailable, installTargetInstalled));
     }
-    int x = buttonLeft;
-    for (int id : ids) {
+    // Folder choices on the left; Close and the primary Install on the right.
+    HDC dc = GetDC(state->window);
+    HFONT font = CreateUiFont(-13, FW_NORMAL);
+    auto place = [&](int id, int x, bool fromRight) {
         HWND button = GetDlgItem(state->window, id);
-        if (button) {
-            MoveWindow(button, x, buttonY, buttonWidth, kDialogButtonHeight, TRUE);
-            x += buttonWidth + kDialogButtonGap;
+        ButtonState* buttonState = button ? GetButtonState(button) : nullptr;
+        if (!buttonState) {
+            return x;
         }
+        const int buttonWidth = std::max(112, TextWidth(dc, buttonState->text, font) + 36);
+        const int left = fromRight ? x - buttonWidth : x;
+        MoveWindow(button, left, buttonY, buttonWidth, kDialogButtonHeight, TRUE);
+        return fromRight ? left - kDialogButtonGap : left + buttonWidth + kDialogButtonGap;
+    };
+    const int left = place(IdChooseFolder, kDialogPanelInset + kDialogButtonInset, false);
+    place(IdWhisperDownloadModel, left, false);
+    place(IdSkip, place(IdInstall, width - kDialogPanelInset - kDialogButtonInset, true), true);
+    // Same spots as the path lines DrawFfmpegDialog leaves empty for them.
+    const int pathLeft = 24 + 16;
+    const int pathWidth = width - 48 - 32;
+    if (HWND toolPath = GetDlgItem(state->window, IdToolPath)) {
+        MoveWindow(toolPath, pathLeft, kToolCardTop + 43, pathWidth, 18, TRUE);
     }
+    if (HWND modelPath = GetDlgItem(state->window, IdWhisperModelPath)) {
+        MoveWindow(modelPath, pathLeft, kToolCardTop + 115, pathWidth, 18, TRUE);
+    }
+    DeleteObject(font);
+    ReleaseDC(state->window, dc);
 }
 
 void LayoutWhisperModelDialog(DialogState* state, int width, int height) {
@@ -2028,10 +1973,9 @@ void LayoutProgressDialog(DialogState* state, int width, int height) {
     const int panelRight = width - kDialogPanelInset;
     const int panelBottom = height - kDialogPanelInset;
     if (state->scrollText) {
-        const int textBottom = IsLoginProgress(state->progressMode)
-            ? panelBottom - kDialogButtonInset - kDialogButtonHeight - 12
-            : height - 134;
-        MoveWindow(state->scrollText, 24, 60, width - 48, std::max(40, textBottom - 60), TRUE);
+        // Login steps always, other tasks only for the error after a failure.
+        const int textBottom = panelBottom - kDialogButtonInset - kDialogButtonHeight - 12;
+        MoveWindow(state->scrollText, 24, kProgressCardTop, width - 48, std::max(40, textBottom - kProgressCardTop), TRUE);
     }
 
     HWND cancel = GetDlgItem(state->window, IdCancel);
@@ -2509,7 +2453,7 @@ void DrawIconGlyph(HDC dc, const RECT& box, wchar_t glyph, COLORREF color, HFONT
 constexpr int kMessageTextLeft = 80;
 
 void DrawMessageIcon(const DialogState* state, HDC dc) {
-    const bool error = state->type == DialogType::Error;
+    const bool error = state->type == DialogType::Error || state->tone == MessageTone::Error;
     const bool warning = !error && state->tone == MessageTone::Warning;
     const bool success = !error && state->tone == MessageTone::Success;
     const Gdiplus::Color fill = error ? Gdiplus::Color(255, 56, 37, 41) : warning ? Gdiplus::Color(255, 58, 46, 24)
@@ -2731,100 +2675,87 @@ void DrawUtilityStatusWrapped(
 void DrawRoundedPanel(HDC dc, const RECT& rect, Gdiplus::Color fill, Gdiplus::Color border, int radius);
 void DrawToolStatusPill(HDC dc, const RECT& rect, const std::wstring& text, bool ok, HFONT smallFont);
 
+int ToolDialogClientHeight(DialogType type) {
+    return kToolCardTop + (type == DialogType::Whisper ? kWhisperCardHeight : kToolCardHeight) + 22 +
+        kDialogButtonHeight + kDialogButtonInset + kDialogPanelInset;
+}
+
+enum class PillTone { Ok, Bad, Neutral };
+
+// Draws a pill as wide as its text; returns its right edge.
+int DrawFittedPill(HDC dc, int left, int top, int maxRight, const std::wstring& text, PillTone tone, HFONT font) {
+    const RECT rect = {left, top, std::min(maxRight, left + TextWidth(dc, text, font) + 24), top + 24};
+    if (tone == PillTone::Neutral) {
+        DrawRoundedPanel(dc, rect, Gdiplus::Color(255, 38, 38, 43), Gdiplus::Color(255, 56, 56, 62), 8);
+        DrawTextBlock(dc, text, rect, kMutedTextColor, font, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        DrawToolStatusPill(dc, rect, text, tone == PillTone::Ok, font);
+    }
+    return rect.right;
+}
+
+// What to do when a tool is missing; a found path is a selectable field placed by the layout.
+void DrawToolPathLine(HDC dc, int left, int top, int right, const std::filesystem::path& path,
+    const std::wstring& missingHint, HFONT textFont) {
+    if (path.empty()) {
+        DrawTextBlock(dc, missingHint, {left, top, right, top + 20}, kMutedTextColor, textFont,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
 void DrawFfmpegDialog(DialogState* state, HDC dc, const RECT& client) {
     DrawDialogBackground(dc, client);
 
     HFONT titleFont = CreateUiFont(-18, FW_SEMIBOLD);
     HFONT textFont = CreateUiFont(-15, FW_NORMAL);
+    HFONT labelFont = CreateUiFont(-14, FW_SEMIBOLD);
     HFONT smallFont = CreateUiFont(-13, FW_NORMAL);
 
-    RECT titleRect = {24, 28, client.right - 24, 58};
-    DrawTextBlock(dc, state->title, titleRect, kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawMessageIcon(state, dc);
+    DrawTextBlock(dc, state->title, {kMessageTextLeft, 24, client.right - 24, 50}, kTextColor, titleFont,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextBlock(dc, state->subtitle, {kMessageTextLeft, 50, client.right - 24, 72}, kMutedTextColor, textFont,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    if (state->type == DialogType::Whisper) {
-        RECT statusCard = WhisperStatusCardRect(client);
-        DrawRoundedPanel(dc, statusCard, Gdiplus::Color(255, 32, 32, 35), Gdiplus::Color(255, 48, 48, 54), 8);
-        const ToolInstallStatus status = state->paths && state->config
-            ? WhisperManager::Resolve(*state->paths, *state->config)
-            : ToolInstallStatus{};
-        const std::filesystem::path modelPath = ResolveDialogWhisperModelPath(state);
-        const bool modelReady = IsRegularFile(modelPath);
-        DrawToolStatusPill(dc, {statusCard.left + 18, statusCard.top + 18, statusCard.left + 112, statusCard.top + 42}, status.installed ? L"dialog.ready" : L"dialog.no", status.installed, smallFont);
-        DrawToolStatusPill(dc, {statusCard.left + 122, statusCard.top + 18, statusCard.left + 232, statusCard.top + 42}, modelReady ? L"dialog.model_2" : L"dialog.no_model", modelReady, smallFont);
-        if (state->config) {
-            const bool cudaAvailable = IsWhisperCudaCandidateAvailable();
-            DrawToolStatusPill(
-                dc,
-                {statusCard.left + 242, statusCard.top + 18, statusCard.left + 352, statusCard.top + 42},
-                WhisperStatusPillText(*state->config, status, cudaAvailable),
-                status.installed,
-                smallFont
-            );
+    const bool whisper = state->type == DialogType::Whisper;
+    const RECT card = {24, kToolCardTop, client.right - 24, kToolCardTop + (whisper ? kWhisperCardHeight : kToolCardHeight)};
+    DrawRoundedPanel(dc, card, Gdiplus::Color(255, 25, 25, 28), Gdiplus::Color(255, 44, 44, 49), 8);  // fill = kToolCardFill
+    const int left = card.left + 16;
+    const int right = card.right - 16;
+    if (!whisper) {
+        const int x = DrawFittedPill(dc, left, card.top + 12, right, state->toolReady ? L"dialog.ready" : L"dialog.no",
+            state->toolReady ? PillTone::Ok : PillTone::Bad, smallFont);
+        if (!state->toolVersion.empty()) {
+            DrawFittedPill(dc, x + 8, card.top + 12, right, state->toolVersion, PillTone::Neutral, smallFont);
         }
-        const std::filesystem::path visibleModelPath = modelReady ? modelPath : std::filesystem::path{};
-        const int pathContentHeight = WhisperPathContentHeight(status.executable, visibleModelPath);
-        state->whisperStatusScrollY = std::clamp(state->whisperStatusScrollY, 0, WhisperStatusMaxScroll(state, client));
-        const RECT pathViewport = WhisperPathViewportRect(statusCard);
-        RECT textViewport = pathViewport;
-        if (pathContentHeight > static_cast<int>(pathViewport.bottom - pathViewport.top)) {
-            textViewport.right -= 24;
-        }
-        const int clipState = SaveDC(dc);
-        IntersectClipRect(dc, textViewport.left, textViewport.top, textViewport.right, textViewport.bottom);
-        int pathTop = textViewport.top - state->whisperStatusScrollY;
-        auto drawPathBlock = [&](const std::wstring& label, const std::filesystem::path& path) {
-            const std::wstring text = WrappedPathForStatus(path);
-            const int textHeight = std::max(24, WrappedLineCount(text) * 22);
-            DrawTextBlock(dc, label, {textViewport.left, pathTop, textViewport.right, pathTop + 22}, kMutedTextColor, textFont, DT_LEFT | DT_SINGLELINE);
-            DrawTextBlock(dc, text, {textViewport.left, pathTop + 22, textViewport.right, pathTop + 22 + textHeight}, kMutedTextColor, textFont, DT_LEFT | DT_WORDBREAK);
-            pathTop += 22 + textHeight + 12;
-        };
-        drawPathBlock(L"whisper-cli.exe:", status.executable);
-        drawPathBlock(L"dialog.model_3", visibleModelPath);
-        RestoreDC(dc, clipState);
-        if (pathContentHeight > static_cast<int>(pathViewport.bottom - pathViewport.top)) {
-            Gdiplus::Graphics graphics(dc);
-            graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-            const RECT thumb = WhisperScrollbarThumb(pathViewport, pathContentHeight, state->whisperStatusScrollY);
-            Gdiplus::SolidBrush trackBrush(Gdiplus::Color(255, 39, 39, 43));
-            Gdiplus::SolidBrush thumbBrush(Gdiplus::Color(255, 86, 86, 92));
-            graphics.FillRectangle(
-                &trackBrush,
-                static_cast<INT>(pathViewport.right - 14),
-                static_cast<INT>(pathViewport.top + 8),
-                6,
-                static_cast<INT>(pathViewport.bottom - pathViewport.top - 16)
-            );
-            graphics.FillRectangle(
-                &thumbBrush,
-                static_cast<INT>(thumb.left),
-                static_cast<INT>(thumb.top),
-                static_cast<INT>(thumb.right - thumb.left),
-                static_cast<INT>(thumb.bottom - thumb.top)
-            );
-        }
-        DrawTextBlock(
-            dc,
-            L"dialog.install_whisper_cpp_then_choose_or_download_a_recognitio",
-            {statusCard.left + 18, statusCard.bottom - 34, statusCard.right - 18, statusCard.bottom - 10},
-            kMutedTextColor,
-            smallFont,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
-        );
+        DrawToolPathLine(dc, left, card.top + 42, right, state->toolPath, L"dialog.tool_not_found_hint", smallFont);
     } else {
-        RECT messageRect = {24, 76, client.right - 24, 206};
-        DrawTextBlock(
-            dc,
-            state->message,
-            messageRect,
-            kTextColor,
-            textFont,
-            DT_LEFT | DT_WORDBREAK
-        );
+        auto drawRow = [&](int top, const std::wstring& label, bool ready, const std::wstring& readyText,
+            const std::wstring& extra, const std::filesystem::path& path, const std::wstring& missingHint) {
+            const int labelRight = left + TextWidth(dc, label, labelFont) + 12;
+            DrawTextBlock(dc, label, {left, top, labelRight, top + 24}, kTextColor, labelFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            const int x = DrawFittedPill(dc, labelRight, top, right, ready ? readyText : L"dialog.no",
+                ready ? PillTone::Ok : PillTone::Bad, smallFont);
+            if (!extra.empty()) {
+                DrawFittedPill(dc, x + 8, top, right, extra, PillTone::Neutral, smallFont);
+            }
+            DrawToolPathLine(dc, left, top + 30, right, path, missingHint, smallFont);
+        };
+        drawRow(card.top + 12, L"whisper-cli.exe", state->toolReady, L"dialog.ready", state->whisperBackendText,
+            state->toolPath, L"dialog.tool_not_found_hint");
+        HPEN divider = CreatePen(PS_SOLID, 1, RGB(44, 44, 49));
+        HGDIOBJ oldPen = SelectObject(dc, divider);
+        MoveToEx(dc, left, card.top + 72, nullptr);
+        LineTo(dc, right, card.top + 72);
+        SelectObject(dc, oldPen);
+        DeleteObject(divider);
+        drawRow(card.top + 84, L"dialog.model_2", !state->whisperModelPath.empty(), L"dialog.model_ready", L"",
+            state->whisperModelPath, L"dialog.not_found_you_can_download_the_recommended_model");
     }
 
     DeleteObject(titleFont);
     DeleteObject(textFont);
+    DeleteObject(labelFont);
     DeleteObject(smallFont);
 }
 
@@ -2911,42 +2842,42 @@ void DrawProgressDialog(DialogState* state, HDC dc, const RECT& client) {
     DrawDialogBackground(dc, client);
 
     HFONT titleFont = CreateUiFont(-18, FW_SEMIBOLD);
+    HFONT textFont = CreateUiFont(-15, FW_NORMAL);
     HFONT smallFont = CreateUiFont(-13, FW_NORMAL);
+    HFONT percentFont = CreateUiFont(-22, FW_SEMIBOLD);
 
-    RECT titleRect = {24, 28, client.right - 24, 58};
-    DrawTextBlock(dc, state->title, titleRect, kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
+    DrawMessageIcon(state, dc);
     if (IsLoginProgress(state->progressMode)) {
-        DeleteObject(titleFont);
-        DeleteObject(smallFont);
-        return;
+        // The login steps are in the scroll text below.
+        DrawTextBlock(dc, state->title, {kMessageTextLeft, 24, client.right - 24, 68}, kTextColor, titleFont,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        DrawTextBlock(dc, state->title, {kMessageTextLeft, 24, client.right - 24, 50}, kTextColor, titleFont,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // After a failure the subtitle says what failed and the scroll text holds the error.
+        DrawTextBlock(dc, state->subtitle.empty() ? state->message : state->subtitle,
+            {kMessageTextLeft, 50, client.right - 24, 72}, kMutedTextColor, textFont,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    const int progressTop = client.bottom - 100;
 
-    const std::wstring sizes = FormatProgressBytes(state->progressDownloaded, state->progressTotal);
-    if (!sizes.empty()) {
-        RECT sizesRect = {24, progressTop - 30, client.right - 24, progressTop - 8};
-        DrawTextBlock(dc, sizes, sizesRect, kMutedTextColor, smallFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (!IsLoginProgress(state->progressMode) && !(state->progressDone && !state->progressSuccess)) {
+        const RECT card = {24, kProgressCardTop, client.right - 24, kProgressCardTop + kProgressCardHeight};
+        DrawRoundedPanel(dc, card, Gdiplus::Color(255, 25, 25, 28), Gdiplus::Color(255, 44, 44, 49), 8);
+        const int percent = state->progressSuccess
+            ? 100
+            : CalculateProgressPercent(state->progressDownloaded, state->progressTotal);
+        DrawTextBlock(dc, FormatProgressBytes(state->progressDownloaded, state->progressTotal),
+            {card.left + 16, card.top + 8, card.right - 100, card.top + 34}, kMutedTextColor, smallFont,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextBlock(dc, std::to_wstring(percent) + L"%", {card.right - 100, card.top + 6, card.right - 16, card.top + 36},
+            kTextColor, percentFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        UiRenderer::DrawProgressBar(dc, {card.left + 16, card.top + 42, card.right - 16, card.top + 52}, percent);
     }
-
-    const int percent = state->progressSuccess
-        ? 100
-        : CalculateProgressPercent(state->progressDownloaded, state->progressTotal);
-    RECT progressRect = {24, progressTop, client.right - 84, progressTop + 8};
-    UiRenderer::DrawProgressBar(dc, progressRect, percent);
-
-    RECT percentRect = {client.right - 74, progressTop - 6, client.right - 24, progressTop + 14};
-    DrawTextBlock(
-        dc,
-        std::to_wstring(percent) + L"%",
-        percentRect,
-        kMutedTextColor,
-        smallFont,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE
-    );
 
     DeleteObject(titleFont);
+    DeleteObject(textFont);
     DeleteObject(smallFont);
+    DeleteObject(percentFont);
 }
 
 void DrawLogsDialog(DialogState* state, HDC dc, const RECT& client) {
@@ -3469,7 +3400,53 @@ void CreateLogsControls(DialogState* state) {
     AddDialogTooltip(state, okButton, L"dialog.closes_the_log_window");
 }
 
+void ShowCopyMenu(HWND owner, HINSTANCE instance, POINT screenPoint,
+    const std::vector<std::pair<std::wstring, std::wstring>>& entries);
+
+// Right click on a tool path: copy the selected part or the whole path.
+LRESULT CALLBACK ToolPathEditProc(HWND edit, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if (message == WM_CONTEXTMENU) {
+        POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (point.x == -1 && point.y == -1) {
+            RECT rect = {};
+            GetWindowRect(edit, &rect);
+            point = {rect.left, rect.bottom};
+        }
+        const std::wstring path = GetChildText(GetParent(edit), GetDlgCtrlID(edit));
+        DWORD start = 0;
+        DWORD end = 0;
+        SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        const std::wstring selected = end > start && end <= path.size() ? path.substr(start, end - start) : L"";
+        ShowCopyMenu(GetParent(edit), reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(edit, GWLP_HINSTANCE)), point,
+            {{L"dialog.copy_2", selected}, {L"dialog.copy_path", path}});
+        return 0;
+    }
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(edit, ToolPathEditProc, 1);
+    }
+    return DefSubclassProc(edit, message, wParam, lParam);
+}
+
+// A borderless read-only field so the path can be selected and copied.
+void CreateToolPathEdit(DialogState* state, int id, const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    HWND edit = CreateWindowExW(0, L"EDIT", path.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | ES_NOHIDESEL,
+        0, 0, 10, 10, state->window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), state->instance, nullptr);
+    if (!edit) {
+        return;
+    }
+    if (!state->editFont) {
+        state->editFont = CreateUiFont(-13, FW_NORMAL);
+    }
+    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(state->editFont), TRUE);
+    SetWindowSubclass(edit, ToolPathEditProc, 1, 0);
+}
+
 void CreateFfmpegControls(DialogState* state) {
+    CreateToolPathEdit(state, IdToolPath, state->toolPath);
     HWND installButton = CreateDarkButton(state->window, state->instance, L"dialog.install", IdInstall, true, false);
     HWND folderButton = CreateDarkButton(state->window, state->instance, L"dialog.choose_folder", IdChooseFolder, false, false);
     HWND skipButton = CreateDarkButton(state->window, state->instance, L"dialog.skip", IdSkip, false, false);
@@ -3492,7 +3469,7 @@ void InvalidateProgressContent(HWND window) {
     }
     RECT client = {};
     GetClientRect(window, &client);
-    RECT progressContent = {20, client.bottom - 134, client.right - 20, client.bottom - 72};
+    RECT progressContent = {20, 20, client.right - 20, kProgressCardTop + kProgressCardHeight + 4};
     InvalidateRect(window, &progressContent, FALSE);
 }
 
@@ -3554,6 +3531,8 @@ void StartProgressWorker(DialogState* state, ProgressTaskKind kind, ProgressWork
 }
 
 void CreateWhisperControls(DialogState* state) {
+    CreateToolPathEdit(state, IdToolPath, state->toolPath);
+    CreateToolPathEdit(state, IdWhisperModelPath, state->whisperModelPath);
     HWND installButton = CreateDarkButton(state->window, state->instance, L"dialog.install", IdInstall, true, false);
     HWND modelButton = CreateDarkButton(state->window, state->instance, L"dialog.choose_model", IdWhisperDownloadModel, false, false);
     HWND folderButton = CreateDarkButton(state->window, state->instance, L"dialog.choose_folder", IdChooseFolder, false, false);
@@ -3565,6 +3544,7 @@ void CreateWhisperControls(DialogState* state) {
 }
 
 void CreateVotControls(DialogState* state) {
+    CreateToolPathEdit(state, IdToolPath, state->toolPath);
     HWND installButton = CreateDarkButton(state->window, state->instance, L"dialog.install", IdInstall, true, false);
     HWND folderButton = CreateDarkButton(state->window, state->instance, L"dialog.choose_folder", IdChooseFolder, false, false);
     HWND skipButton = CreateDarkButton(state->window, state->instance, L"app.close", IdSkip, false, false);
@@ -3574,6 +3554,7 @@ void CreateVotControls(DialogState* state) {
 }
 
 void CreateDenoControls(DialogState* state) {
+    CreateToolPathEdit(state, IdToolPath, state->toolPath);
     const bool installed = state->paths && state->config && DenoManager(*state->paths).Resolve(*state->config).installed;
     HWND installButton = CreateDarkButton(state->window, state->instance,
         installed ? L"dialog.reinstall_deno" : L"dialog.install", IdInstall, true, false);
@@ -3882,6 +3863,10 @@ bool ShowYandexLogin(DialogState* settings) {
 
 void CreateProgressControls(DialogState* state) {
     state->scrollText = CreateScrollText(state->window, state->instance, state->message);
+    state->iconGlyph = IsLoginProgress(state->progressMode) ? L'\xE8D7' : L'\xE896';  // Key : Download
+    if (!IsLoginProgress(state->progressMode) && state->scrollText) {
+        ShowWindow(state->scrollText, SW_HIDE);  // shown with the error after a failure
+    }
     HWND cancelButton = CreateDarkButton(state->window, state->instance, L"dialog.cancel", IdCancel, false, false);
     AddDialogTooltip(state, cancelButton, L"dialog.cancels_the_current_operation");
     if (state->progressMode == ProgressMode::CookieLogin) {
@@ -4330,6 +4315,17 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_CTLCOLORSTATIC:
+        if (state && (GetDlgCtrlID(reinterpret_cast<HWND>(lParam)) == IdToolPath ||
+            GetDlgCtrlID(reinterpret_cast<HWND>(lParam)) == IdWhisperModelPath)) {
+            HDC editDc = reinterpret_cast<HDC>(wParam);
+            SetBkColor(editDc, kToolCardFill);
+            SetTextColor(editDc, kMutedTextColor);
+            SetDCBrushColor(editDc, kToolCardFill);
+            return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+        }
+        break;
+
     case WM_CTLCOLOREDIT:
         if (state &&
             ((state->type == DialogType::Settings && reinterpret_cast<HWND>(lParam) == GetDlgItem(window, IdCookiePathEdit)) ||
@@ -4435,25 +4431,6 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
         break;
 
     case WM_MOUSEWHEEL:
-        if (state && state->type == DialogType::Whisper) {
-            RECT client = {};
-            GetClientRect(window, &client);
-            const int maxScroll = WhisperStatusMaxScroll(state, client);
-            if (maxScroll > 0) {
-                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                const int nextScroll = std::clamp(
-                    state->whisperStatusScrollY - ((delta / WHEEL_DELTA) * 44),
-                    0,
-                    maxScroll
-                );
-                if (nextScroll != state->whisperStatusScrollY) {
-                    state->whisperStatusScrollY = nextScroll;
-                    RECT dirty = PaddedRect(WhisperPathViewportRect(WhisperStatusCardRect(client)), 2);
-                    InvalidateRect(window, &dirty, FALSE);
-                }
-                return 0;
-            }
-        }
         if (state && state->type == DialogType::Settings &&
             (state->settingsSection == SettingsSection::Downloads ||
              state->settingsSection == SettingsSection::Tools)) {
@@ -5147,6 +5124,8 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             const bool whisperModelReady = progressKind == ProgressTaskKind::WhisperInstall &&
                 IsRegularFile(ResolveDialogWhisperModelPath(state));
             if (state->progressSuccess) {
+                state->tone = MessageTone::Success;
+                state->iconGlyph = L'\xE930';  // Completed
                 std::optional<std::wstring> successMessage;
                 {
                     std::lock_guard lock(state->progressMutex);
@@ -5177,6 +5156,12 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     state->progressError.reset();
                 }
                 state->message = error ? *error : ProgressTaskFailureMessage(progressKind);
+                state->tone = MessageTone::Error;
+                state->iconGlyph = 0;
+                if (!IsLoginProgress(state->progressMode) && state->scrollText) {
+                    state->subtitle = ProgressTaskFailureMessage(progressKind);
+                    ShowWindow(state->scrollText, SW_SHOW);
+                }
             }
             const std::wstring doneButtonText = ProgressDoneButtonText(
                 progressKind,
@@ -5232,9 +5217,9 @@ LRESULT CALLBACK DialogWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             CloseHandle(state->cancelEvent);
             state->cancelEvent = nullptr;
         }
-        if (state && state->settingsEditFont) {
-            DeleteObject(state->settingsEditFont);
-            state->settingsEditFont = nullptr;
+        if (state && state->editFont) {
+            DeleteObject(state->editFont);
+            state->editFont = nullptr;
         }
         if (state &&
             state->type == DialogType::Settings &&
@@ -5621,17 +5606,20 @@ int HitTestLogLine(LogViewState* state, int contentY) {
         ? static_cast<int>(line - state->layouts.begin()) : -1;
 }
 
-void ShowLogCopyMenu(HWND owner, HINSTANCE instance, POINT screenPoint, const std::wstring& text) {
-    if (text.empty()) {
-        return;
-    }
+constexpr int kCopyMenuItemHeight = 34;  // UiRenderer's popup item height
 
+// A dark popup whose items each copy a text: {label key, text to copy}.
+void ShowCopyMenu(HWND owner, HINSTANCE instance, POINT screenPoint,
+    const std::vector<std::pair<std::wstring, std::wstring>>& entries) {
     auto* state = new LogCopyMenuState{};
     state->owner = owner;
-    state->text = text;
+    for (const auto& [label, text] : entries) {
+        state->items.push_back({static_cast<UINT>(state->items.size() + 1), label, false, !text.empty()});
+        state->texts.push_back(text);
+    }
 
-    constexpr int menuWidth = 148;
-    constexpr int menuHeight = 36;
+    constexpr int menuWidth = 172;
+    const int menuHeight = 4 + kCopyMenuItemHeight * static_cast<int>(state->items.size());
     RECT workArea = {};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     const int x = std::max(
@@ -5663,6 +5651,12 @@ void ShowLogCopyMenu(HWND owner, HINSTANCE instance, POINT screenPoint, const st
     }
     ShowWindow(menu, SW_SHOW);
     SetFocus(menu);
+}
+
+void ShowLogCopyMenu(HWND owner, HINSTANCE instance, POINT screenPoint, const std::wstring& text) {
+    if (!text.empty()) {
+        ShowCopyMenu(owner, instance, screenPoint, {{L"dialog.copy_2", text}});
+    }
 }
 
 HWND CreateLogView(HWND parent, HINSTANCE instance, const std::wstring& text) {
@@ -5704,44 +5698,56 @@ LRESULT CALLBACK LogCopyMenuProc(HWND window, UINT message, WPARAM wParam, LPARA
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
         return TRUE;
     }
+    // Copies the item's text and closes; a disabled item keeps the menu open.
+    auto copyItem = [state, window](UINT id) {
+        if (!state || id == 0 || id > state->items.size() || !state->items[id - 1].enabled) {
+            return;
+        }
+        CopyTextToClipboard(state->owner ? state->owner : window, state->texts[id - 1]);
+        DestroyWindow(window);
+    };
 
     switch (message) {
     case WM_ERASEBKGND:
         return 1;
 
     case WM_MOUSEMOVE:
-        if (state && !state->hot) {
-            state->hot = true;
-            TRACKMOUSEEVENT track = {};
-            track.cbSize = sizeof(track);
-            track.dwFlags = TME_LEAVE;
-            track.hwndTrack = window;
-            TrackMouseEvent(&track);
-            InvalidateRect(window, nullptr, FALSE);
+        if (state) {
+            const int y = GET_Y_LPARAM(lParam) - 2;
+            const UINT hot = y >= 0 && y / kCopyMenuItemHeight < static_cast<int>(state->items.size())
+                ? static_cast<UINT>(y / kCopyMenuItemHeight + 1)
+                : 0;
+            if (hot != state->hot) {
+                state->hot = hot;
+                TRACKMOUSEEVENT track = {};
+                track.cbSize = sizeof(track);
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = window;
+                TrackMouseEvent(&track);
+                InvalidateRect(window, nullptr, FALSE);
+            }
         }
         return 0;
 
     case WM_MOUSELEAVE:
         if (state && state->hot) {
-            state->hot = false;
+            state->hot = 0;
             InvalidateRect(window, nullptr, FALSE);
         }
         return 0;
 
     case WM_PAINT:
         PaintBuffered(window, [state](HDC dc, const RECT& client) {
-            const std::vector<UiRenderer::PopupMenuItem> items = {
-                {1, L"dialog.copy_2", false}
-            };
-            UiRenderer::DrawPopupMenu(dc, client, items, state && state->hot ? 1 : 0);
+            if (state) {
+                UiRenderer::DrawPopupMenu(dc, client, state->items, state->hot);
+            }
         });
         return 0;
 
     case WM_LBUTTONUP:
         if (state) {
-            CopyTextToClipboard(state->owner ? state->owner : window, state->text);
+            copyItem(state->hot);
         }
-        DestroyWindow(window);
         return 0;
 
     case WM_KEYDOWN:
@@ -5749,11 +5755,8 @@ LRESULT CALLBACK LogCopyMenuProc(HWND window, UINT message, WPARAM wParam, LPARA
             DestroyWindow(window);
             return 0;
         }
-        if (wParam == VK_RETURN || wParam == VK_SPACE) {
-            if (state) {
-                CopyTextToClipboard(state->owner ? state->owner : window, state->text);
-            }
-            DestroyWindow(window);
+        if (state && (wParam == VK_RETURN || wParam == VK_SPACE)) {
+            copyItem(state->hot ? state->hot : 1);
             return 0;
         }
         break;
@@ -6167,6 +6170,24 @@ bool ShowAppVersionDialog(HWND owner, HINSTANCE instance, const std::wstring& ne
     return confirmed;
 }
 
+void SetToolDialogStatus(DialogState* state, wchar_t glyph, bool ready, const std::wstring& version,
+    const std::filesystem::path& path) {
+    state->iconGlyph = glyph;
+    state->tone = ready ? MessageTone::Success : MessageTone::Warning;
+    state->toolReady = ready;
+    state->toolVersion = ready ? version : L"";
+    state->toolPath = ready ? path : std::filesystem::path{};
+}
+
+bool ShowToolDialog(DialogState* state, int width) {
+    bool saved = false;
+    state->savedResult = &saved;
+    RECT frame = {0, 0, width, ToolDialogClientHeight(state->type)};
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    ShowModal(state, frame.right - frame.left, frame.bottom - frame.top);
+    return saved;
+}
+
 } // namespace
 
 void ShowInfoDialog(HWND owner, HINSTANCE instance, const std::wstring& title, const std::wstring& message) {
@@ -6298,11 +6319,9 @@ bool ShowFfmpegDialog(HWND owner, HINSTANCE instance, const AppPaths& paths, App
     state->config = &config;
     const FfmpegStatus status = ResolveDialogFfmpegStatus(state);
     state->title = FfmpegDialogTitle(status);
-    state->message = FfmpegDialogMessage(status);
-    bool saved = false;
-    state->savedResult = &saved;
-    ShowModal(state, 600, 370);
-    return saved;
+    state->subtitle = L"dialog.ffmpeg_purpose";
+    SetToolDialogStatus(state, L'\xE714', status.available, status.version, status.ffmpegExe);  // Video
+    return ShowToolDialog(state, 620);
 }
 
 bool ShowWhisperDialog(HWND owner, HINSTANCE instance, const AppPaths& paths, AppConfig& config) {
@@ -6316,11 +6335,14 @@ bool ShowWhisperDialog(HWND owner, HINSTANCE instance, const AppPaths& paths, Ap
     const std::filesystem::path modelPath = ResolveDialogWhisperModelPath(state);
     const bool modelReady = IsRegularFile(modelPath);
     state->title = WhisperDialogTitle(status, modelReady);
-    state->message = WhisperDialogMessage(status, modelPath, modelReady);
-    bool saved = false;
-    state->savedResult = &saved;
-    ShowModal(state, 680, 400);
-    return saved;
+    state->subtitle = L"dialog.whisper_purpose";
+    SetToolDialogStatus(state, L'\xE720', status.installed, status.version, status.executable);  // Microphone
+    state->tone = status.installed && modelReady ? MessageTone::Success : MessageTone::Warning;
+    state->whisperModelPath = modelReady ? modelPath : std::filesystem::path{};
+    if (status.installed) {
+        state->whisperBackendText = WhisperStatusPillText(config, status, IsWhisperCudaCandidateAvailable());
+    }
+    return ShowToolDialog(state, 680);
 }
 
 bool ShowWhisperModelDialog(HWND owner, HINSTANCE instance, const AppPaths& paths, AppConfig& config) {
@@ -6348,11 +6370,9 @@ bool ShowVotDialog(HWND owner, HINSTANCE instance, const AppPaths& paths, AppCon
         ? VotExeManager::Resolve(*state->paths, config)
         : VotExeManager::ResolveUserPath(config.votExePath);
     state->title = VotDialogTitle(status);
-    state->message = VotDialogMessage(status);
-    bool saved = false;
-    state->savedResult = &saved;
-    ShowModal(state, 620, 370);
-    return saved;
+    state->subtitle = L"dialog.vot_purpose";
+    SetToolDialogStatus(state, L'\xE8C1', status.available, status.version, status.executable);  // Characters
+    return ShowToolDialog(state, 620);
 }
 
 bool ShowDenoDialog(HWND owner, HINSTANCE instance, const AppPaths& paths, AppConfig& config) {
@@ -6364,11 +6384,9 @@ bool ShowDenoDialog(HWND owner, HINSTANCE instance, const AppPaths& paths, AppCo
     state->config = &config;
     const ToolInstallStatus status = state->paths ? DenoManager(*state->paths).Resolve(config) : ToolInstallStatus{};
     state->title = DenoDialogTitle(status);
-    state->message = DenoDialogMessage(status);
-    bool saved = false;
-    state->savedResult = &saved;
-    ShowModal(state, 620, 370);
-    return saved;
+    state->subtitle = L"dialog.deno_purpose";
+    SetToolDialogStatus(state, L'\xE943', status.installed, status.version, status.executable);  // Code
+    return ShowToolDialog(state, 620);
 }
 
 bool ShowDenoInstallProgress(HWND owner, HINSTANCE instance, const AppPaths& paths, AppConfig& config) {
