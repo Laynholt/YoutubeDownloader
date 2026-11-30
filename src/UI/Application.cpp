@@ -106,9 +106,13 @@ struct EditSubclassState {
     HINSTANCE instance = nullptr;
 };
 
+enum class QueueIcon { Pause, Play, Stop, Close, Captions, Translate };
+
 struct QueueActionRect {
     int action = 0;
-    std::wstring text;
+    QueueIcon icon = QueueIcon::Close;
+    const wchar_t* tooltip = L"";
+    bool corner = false;        // the small remove cross in the row's top-right corner; other actions are accent icons
     RECT rect = {};
 };
 
@@ -217,7 +221,7 @@ std::wstring TaskStateText(DownloadTaskState state) {
     case DownloadTaskState::Failed:
         return L"app.error";
     case DownloadTaskState::Canceled:
-        return L"app.canceled";
+        return L"app.paused";
     }
     return L"";
 }
@@ -303,30 +307,56 @@ QueueTaskAction QueueTaskActionFromId(int action) {
 
 std::vector<QueueActionRect> BuildQueueActionRects(
     const RECT& row,
-    const std::vector<QueueTaskActionItem>& actions
+    const DownloadTaskSnapshot& task,
+    bool postProcessingBusy
 ) {
-    constexpr int buttonHeight = 26;
-    constexpr int gap = 8;
-    auto actionWidth = [](QueueTaskAction action) {
-        return action == QueueTaskAction::Transcribe ? 132 : 96;
-    };
-    int totalWidth = 0;
-    for (const QueueTaskActionItem& item : actions) {
-        totalWidth += actionWidth(item.action);
+    std::vector<QueueActionRect> actions;
+    if (IsRunningTaskState(task.state)) {
+        // Canceling keeps partial files and Resume continues them, so it reads as a pause.
+        actions.push_back({kQueueActionCancel, QueueIcon::Pause, L"app.pause_download_tip"});
+    } else {
+        const bool completed = task.state == DownloadTaskState::Completed;
+        for (const QueueTaskActionItem& item : BuildQueueTaskActions(BuildQueueActionInputForTask(task, postProcessingBusy))) {
+            switch (item.action) {
+            case QueueTaskAction::Transcribe:
+                actions.push_back({kQueueActionTranscribe, QueueIcon::Captions, L"app.transcribe_tip"});
+                break;
+            case QueueTaskAction::Translate:
+                actions.push_back({kQueueActionTranslate, QueueIcon::Translate, L"app.translate_tip"});
+                break;
+            case QueueTaskAction::Retry:
+                actions.push_back({kQueueActionRetry, QueueIcon::Play, L"app.resume_download_tip"});
+                break;
+            case QueueTaskAction::CancelPostProcessing:
+                actions.push_back({kQueueActionCancel, QueueIcon::Stop, L"app.stop_processing_tip"});
+                break;
+            case QueueTaskAction::Clear:
+                actions.push_back({kQueueActionDelete, QueueIcon::Close,
+                    completed ? L"app.close_task_tip" : L"app.delete_task_tip", true});
+                break;
+            case QueueTaskAction::None:
+                break;
+            }
+        }
     }
-    if (!actions.empty()) {
-        totalWidth += gap * (static_cast<int>(actions.size()) - 1);
+
+    // Icons end left of the corner cross even when it is absent, so they keep their place across states.
+    constexpr int iconWidth = 30;
+    constexpr int gap = 6;
+    int iconCount = 0;
+    for (const QueueActionRect& action : actions) {
+        iconCount += action.corner ? 0 : 1;
     }
-    int left = row.right - 12 - totalWidth;
-    std::vector<QueueActionRect> rects;
-    rects.reserve(actions.size());
-    for (const QueueTaskActionItem& item : actions) {
-        const int width = actionWidth(item.action);
-        RECT rect = {left, row.top + 12, left + width, row.top + 12 + buttonHeight};
-        rects.push_back({QueueActionId(item.action), item.text, rect});
-        left = rect.right + gap;
+    int left = row.right - 38 - iconCount * iconWidth - std::max(0, iconCount - 1) * gap;
+    for (QueueActionRect& action : actions) {
+        if (action.corner) {
+            action.rect = {row.right - 24, row.top + 4, row.right - 4, row.top + 24};
+        } else {
+            action.rect = {left, row.top + 5, left + iconWidth, row.top + 33};
+            left += iconWidth + gap;
+        }
     }
-    return rects;
+    return actions;
 }
 
 RECT QueueActionTextBounds(const RECT& row, const std::vector<QueueActionRect>& actions) {
@@ -518,22 +548,102 @@ bool IsTooltipRelayMessage(UINT message) {
     }
 }
 
-void DrawSmallActionButton(HDC dc, const RECT& rect, const std::wstring& text, bool primary, bool hot) {
+// Outlines follow Tabler Icons (MIT) on their 24-unit grid (translate redrawn as a plainer 文A);
+// play, pause and stop are filled to read bolder.
+void DrawQueueIcon(Gdiplus::Graphics& graphics, QueueIcon icon, const RECT& box, float size, COLORREF color) {
+    const Gdiplus::GraphicsState saved = graphics.Save();
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    graphics.TranslateTransform(
+        (box.left + box.right - size) / 2.0f,
+        (box.top + box.bottom - size) / 2.0f);
+    graphics.ScaleTransform(size / 24.0f, size / 24.0f);
+
+    const Gdiplus::Color ink(255, GetRValue(color), GetGValue(color), GetBValue(color));
+    Gdiplus::Pen pen(ink, icon == QueueIcon::Close ? 2.75f : 2.0f);
+    pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    Gdiplus::SolidBrush brush(ink);
+    Gdiplus::GraphicsPath path;
+    auto roundedBox = [&path](float x, float y, float w, float h, float r) {
+        path.StartFigure();
+        path.AddArc(x, y, 2 * r, 2 * r, 180.0f, 90.0f);
+        path.AddArc(x + w - 2 * r, y, 2 * r, 2 * r, 270.0f, 90.0f);
+        path.AddArc(x + w - 2 * r, y + h - 2 * r, 2 * r, 2 * r, 0.0f, 90.0f);
+        path.AddArc(x, y + h - 2 * r, 2 * r, 2 * r, 90.0f, 90.0f);
+        path.CloseFigure();
+    };
+    auto letterC = [&path](float right) {  // "c" of the CC badge, 3 units wide
+        path.StartFigure();
+        path.AddArc(right - 3.0f, 9.0f, 3.0f, 3.0f, 0.0f, -180.0f);
+        path.AddArc(right - 3.0f, 12.0f, 3.0f, 3.0f, 180.0f, -180.0f);
+    };
+
+    switch (icon) {
+    case QueueIcon::Pause:
+        roundedBox(6.0f, 5.0f, 4.0f, 14.0f, 1.0f);
+        roundedBox(14.0f, 5.0f, 4.0f, 14.0f, 1.0f);
+        graphics.FillPath(&brush, &path);
+        break;
+    case QueueIcon::Play: {
+        const Gdiplus::PointF points[] = {{7.0f, 4.0f}, {7.0f, 20.0f}, {20.0f, 12.0f}};
+        path.AddPolygon(points, 3);
+        graphics.FillPath(&brush, &path);
+        graphics.DrawPath(&pen, &path);  // rounds the corners
+        break;
+    }
+    case QueueIcon::Stop:
+        roundedBox(6.0f, 6.0f, 12.0f, 12.0f, 2.0f);
+        graphics.FillPath(&brush, &path);
+        break;
+    case QueueIcon::Close:
+        graphics.DrawLine(&pen, 18.0f, 6.0f, 6.0f, 18.0f);
+        graphics.DrawLine(&pen, 6.0f, 6.0f, 18.0f, 18.0f);
+        break;
+    case QueueIcon::Captions:
+        roundedBox(3.0f, 5.0f, 18.0f, 14.0f, 2.0f);
+        letterC(10.0f);
+        letterC(17.0f);
+        graphics.DrawPath(&pen, &path);
+        break;
+    case QueueIcon::Translate:
+        path.AddLine(8.0f, 2.5f, 8.0f, 5.0f);
+        path.StartFigure();
+        path.AddLine(3.0f, 5.0f, 13.0f, 5.0f);
+        path.StartFigure();
+        path.AddBezier(10.5f, 5.0f, 10.0f, 9.0f, 7.5f, 12.5f, 3.5f, 14.0f);
+        path.StartFigure();
+        path.AddBezier(5.5f, 5.0f, 6.0f, 9.0f, 8.5f, 12.5f, 12.5f, 14.0f);
+        path.StartFigure();
+        path.AddLine(12.0f, 21.0f, 16.5f, 11.0f);
+        path.AddLine(16.5f, 11.0f, 21.0f, 21.0f);
+        path.StartFigure();
+        path.AddLine(13.8f, 17.0f, 19.2f, 17.0f);
+        graphics.DrawPath(&pen, &path);
+        break;
+    }
+    graphics.Restore(saved);
+}
+
+void DrawQueueActionButton(HDC dc, const QueueActionRect& action, bool hot) {
     Gdiplus::Graphics graphics(dc);
     graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
     Gdiplus::GraphicsPath path;
-    AddRoundedRect(path, rect, 6);
-    const Gdiplus::Color primaryFill = hot ? Gdiplus::Color(255, 245, 91, 104) : Gdiplus::Color(255, 232, 72, 85);
-    const Gdiplus::Color secondaryFill = hot ? Gdiplus::Color(255, 55, 55, 61) : Gdiplus::Color(255, 42, 42, 46);
-    const Gdiplus::Color secondaryBorder = hot ? Gdiplus::Color(255, 86, 86, 94) : Gdiplus::Color(255, 58, 58, 64);
-    Gdiplus::SolidBrush fill(primary ? primaryFill : secondaryFill);
-    Gdiplus::Pen border(primary ? primaryFill : secondaryBorder, 1.0f);
-    graphics.FillPath(&fill, &path);
-    graphics.DrawPath(&border, &path);
+    COLORREF iconColor = kTextColor;
+    if (action.corner) {
+        if (hot) {
+            AddRoundedRect(path, action.rect, 5);
+            Gdiplus::SolidBrush fill(Gdiplus::Color(255, 55, 55, 61));
+            graphics.FillPath(&fill, &path);
+        } else {
+            iconColor = RGB(138, 138, 146);
+        }
+    } else {
+        AddRoundedRect(path, action.rect, 7);
+        Gdiplus::SolidBrush fill(hot ? Gdiplus::Color(255, 245, 91, 104) : Gdiplus::Color(255, 232, 72, 85));
+        graphics.FillPath(&fill, &path);
+    }
 
-    HFONT font = CreateUiFont(-12, FW_NORMAL);
-    DrawTextBlock(dc, text, rect, kTextColor, font, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    DeleteObject(font);
+    DrawQueueIcon(graphics, action.icon, action.rect, action.corner ? 12.0f : 18.0f, iconColor);
 }
 
 bool DrawImageCover(HDC dc, const RECT& target, const std::filesystem::path& imagePath, int radius) {
@@ -644,6 +754,24 @@ void AddTooltip(HWND tooltip, HWND parent, HWND tool, const wchar_t* text) {
     info.uId = reinterpret_cast<UINT_PTR>(tool);
     info.lpszText = const_cast<LPWSTR>(text);
     SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+}
+
+// One tooltip tool follows the hovered queue action; an empty rect hides it.
+constexpr UINT_PTR kQueueActionToolId = 1;
+
+void SetQueueActionTooltip(HWND tooltip, HWND owner, const RECT& rect, const std::wstring& text) {
+    if (!tooltip) {
+        return;
+    }
+    TOOLINFOW info = {};
+    info.cbSize = TooltipInfoSize();
+    info.hwnd = owner;
+    info.uId = kQueueActionToolId;
+    info.rect = rect;
+    info.lpszText = const_cast<LPWSTR>(text.c_str());
+    SendMessageW(tooltip, TTM_POP, 0, 0);
+    SendMessageW(tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&info));
+    SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
 }
 
 void CachePreviewThumbnailTree(YtDlpClient& client, VideoPreview& preview, HANDLE cancelEvent, Logger* logger) {
@@ -1862,6 +1990,14 @@ void Application::CreateControls() {
     addTooltip(m_logsButton, L"app.opens_the_current_log_file");
     addTooltip(m_clearFinishedButton, L"app.clears_completed_and_failed_tasks_from_the_list_files_on");
     addTooltip(m_settingsButton, L"app.opens_quality_container_ffmpeg_and_application_behavior");
+    if (m_tooltip) {
+        TOOLINFOW queueTool = {};
+        queueTool.cbSize = TooltipInfoSize();
+        queueTool.hwnd = m_window;
+        queueTool.uId = kQueueActionToolId;
+        queueTool.lpszText = const_cast<LPWSTR>(L"");
+        SendMessageW(m_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&queueTool));
+    }
 
     RECT client = {};
     GetClientRect(m_window, &client);
@@ -2014,27 +2150,7 @@ void Application::DrawQueueContent(HDC dc, const RECT& queueRect) {
         const int textLeft = thumb.right + 14;
         const bool postProcessingActive = m_postProcessingTaskId == task.id;
         const bool postProcessingBusy = HasPostProcessingOperationForTask(task.id);
-        std::vector<QueueTaskActionItem> actionItems;
-        if (IsRunningTaskState(task.state)) {
-            actionItems.push_back({QueueTaskAction::Clear, L"app.cancel"});
-        } else {
-            actionItems = BuildQueueTaskActions(BuildQueueActionInputForTask(task, postProcessingBusy));
-            for (QueueTaskActionItem& item : actionItems) {
-                if (item.action == QueueTaskAction::Retry) {
-                    item.text = L"app.resume";
-                } else if (item.action == QueueTaskAction::Clear && task.state == DownloadTaskState::Completed) {
-                    item.text = L"app.close";
-                } else if (item.action == QueueTaskAction::Clear) {
-                    item.text = L"app.delete";
-                }
-            }
-        }
-        std::vector<QueueActionRect> actionRects = BuildQueueActionRects(row, actionItems);
-        for (QueueActionRect& action : actionRects) {
-            if (IsRunningTaskState(task.state)) {
-                action.action = kQueueActionCancel;
-            }
-        }
+        const std::vector<QueueActionRect> actionRects = BuildQueueActionRects(row, task, postProcessingBusy);
         const RECT actionBounds = QueueActionTextBounds(row, actionRects);
         const int textRight = actionRects.empty() ? row.right - 14 : actionBounds.left - 12;
 
@@ -2111,15 +2227,7 @@ void Application::DrawQueueContent(HDC dc, const RECT& queueRect) {
         }
 
         for (const QueueActionRect& action : actionRects) {
-            DrawSmallActionButton(
-                dc,
-                action.rect,
-                action.text,
-                action.action == kQueueActionRetry ||
-                    action.action == kQueueActionTranscribe ||
-                    action.action == kQueueActionTranslate,
-                m_hotQueueTaskId == task.id && m_hotQueueAction == action.action
-            );
+            DrawQueueActionButton(dc, action, m_hotQueueTaskId == task.id && m_hotQueueAction == action.action);
         }
 
     }
@@ -2195,21 +2303,7 @@ bool Application::HandleQueueClick(POINT point) {
 
         const DownloadTaskSnapshot& task = tasks[static_cast<size_t>(taskIndex)];
         const bool postProcessingBusy = HasPostProcessingOperationForTask(task.id);
-        std::vector<QueueTaskActionItem> actionItems;
-        if (IsRunningTaskState(task.state)) {
-            actionItems.push_back({QueueTaskAction::Clear, L"app.cancel"});
-        } else {
-            actionItems = BuildQueueTaskActions(BuildQueueActionInputForTask(
-                task,
-                postProcessingBusy
-            ));
-        }
-        std::vector<QueueActionRect> actionRects = BuildQueueActionRects(row, actionItems);
-        for (QueueActionRect& action : actionRects) {
-            if (IsRunningTaskState(task.state)) {
-                action.action = kQueueActionCancel;
-            }
-        }
+        const std::vector<QueueActionRect> actionRects = BuildQueueActionRects(row, task, postProcessingBusy);
 
         bool handled = false;
         bool removedRow = false;
@@ -2321,6 +2415,8 @@ bool Application::HandleQueueContextMenu(POINT point) {
 bool Application::UpdateQueueHover(POINT point) {
     int hotTaskId = 0;
     int hotAction = 0;
+    RECT hotRect = {};
+    const wchar_t* hotTooltip = L"";
     RECT client = {};
     GetClientRect(m_window, &client);
     const RECT queueRect = QueuePanelRectForClient(client);
@@ -2358,25 +2454,13 @@ bool Application::UpdateQueueHover(POINT point) {
 
             const DownloadTaskSnapshot& task = tasks[static_cast<size_t>(taskIndex)];
             const bool postProcessingBusy = HasPostProcessingOperationForTask(task.id);
-            std::vector<QueueTaskActionItem> actionItems;
-            if (IsRunningTaskState(task.state)) {
-                actionItems.push_back({QueueTaskAction::Clear, L"app.cancel"});
-            } else {
-                actionItems = BuildQueueTaskActions(BuildQueueActionInputForTask(
-                    task,
-                    postProcessingBusy
-                ));
-            }
-            std::vector<QueueActionRect> actionRects = BuildQueueActionRects(row, actionItems);
-            for (QueueActionRect& action : actionRects) {
-                if (IsRunningTaskState(task.state)) {
-                    action.action = kQueueActionCancel;
-                }
-            }
+            const std::vector<QueueActionRect> actionRects = BuildQueueActionRects(row, task, postProcessingBusy);
             for (const QueueActionRect& action : actionRects) {
                 if (PtInRect(&action.rect, point)) {
                     hotTaskId = task.id;
                     hotAction = action.action;
+                    hotRect = action.rect;
+                    hotTooltip = action.tooltip;
                     break;
                 }
             }
@@ -2390,6 +2474,7 @@ bool Application::UpdateQueueHover(POINT point) {
 
     m_hotQueueTaskId = hotTaskId;
     m_hotQueueAction = hotAction;
+    SetQueueActionTooltip(m_tooltip, m_window, hotRect, Localization::UiText(hotTooltip));
     InvalidateRect(m_window, &queueRect, FALSE);
     return hotAction != 0;
 }
@@ -2401,6 +2486,7 @@ void Application::ClearQueueHover() {
 
     m_hotQueueTaskId = 0;
     m_hotQueueAction = 0;
+    SetQueueActionTooltip(m_tooltip, m_window, {}, L"");
     RECT client = {};
     GetClientRect(m_window, &client);
     const RECT queueRect = QueuePanelRectForClient(client);

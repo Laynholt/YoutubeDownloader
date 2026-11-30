@@ -307,7 +307,7 @@ bool DownloadQueue::Cancel(int id) {
     TaskRecord& task = it->second;
     if (task.snapshot.state == DownloadTaskState::Queued) {
         task.snapshot.state = DownloadTaskState::Canceled;
-        task.snapshot.statusText = L"app.canceled";
+        task.snapshot.statusText = L"app.paused";
         if (m_logger) {
             m_logger->Info(L"Download task canceled while queued: id=" + std::to_wstring(id));
         }
@@ -719,7 +719,7 @@ void DownloadQueue::FinishTask(int id, std::stop_token stopToken, const Download
     --m_activeCount;
     if (it->second.cancelRequested || stopToken.stop_requested()) {
         it->second.snapshot.state = DownloadTaskState::Canceled;
-        it->second.snapshot.statusText = L"app.canceled";
+        it->second.snapshot.statusText = L"app.paused";
         if (m_logger) {
             m_logger->Info(L"Download task canceled: id=" + std::to_wstring(id));
         }
