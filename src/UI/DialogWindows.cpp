@@ -212,6 +212,9 @@ struct ButtonState {
     bool enabled = true;
     bool hot = false;
     bool pressed = false;
+    bool segment = false;  // part of a segmented switch; `primary` marks the chosen option
+    bool segmentFirst = false;
+    bool segmentLast = false;
     std::wstring textKey;
     std::wstring text;
 };
@@ -2213,6 +2216,46 @@ void LayoutSettingsScrollableControls(DialogState* state, int width, int height)
     }, state->settingsSection == SettingsSection::Tools, viewport);
 }
 
+constexpr int kSegmentWidth = 150;
+
+void MarkSegmentButtons(std::initializer_list<HWND> buttons) {
+    size_t index = 0;
+    for (HWND button : buttons) {
+        if (ButtonState* buttonState = button ? GetButtonState(button) : nullptr) {
+            buttonState->segment = true;
+            buttonState->segmentFirst = index == 0;
+            buttonState->segmentLast = index + 1 == buttons.size();
+        }
+        ++index;
+    }
+}
+
+// Choice groups drawn as one segmented switch; the buttons tile the track and each paints its slice.
+struct SettingsSegmentGroup {
+    SettingsSection section;
+    RECT track;
+    std::vector<int> ids;
+};
+
+std::vector<SettingsSegmentGroup> SettingsSegmentGroups(const DialogState* state, int width, int height) {
+    auto group = [](SettingsSection section, int left, int top, std::vector<int> ids) {
+        const int right = left + static_cast<int>(ids.size()) * kSegmentWidth;
+        return SettingsSegmentGroup{section, {left, top, right, top + 34}, std::move(ids)};
+    };
+    const RECT engine = SettingsTranscriptionEngineCardRect(state, width, height);
+    const RECT subtitles = SettingsTranscriptionSubtitleCardRect(state, width, height);
+    const RECT voice = SettingsTranslationWorkflowCardRect(state, width, height);
+    return {
+        group(SettingsSection::Transcription, engine.left + kSettingsCardPadding, engine.top + kSettingsCardControlTop,
+            {IdTranscriptionWhisper, IdTranscriptionVot}),
+        group(SettingsSection::Transcription, subtitles.left + kSettingsCardPadding, subtitles.top + kSettingsCardControlTop,
+            {IdSubtitleModeOff, IdSubtitleModeTrack, IdSubtitleModeBurn}),
+        // Right of the 150 px language list.
+        group(SettingsSection::Translation, voice.left + kSettingsCardPadding + 166, voice.top + kSettingsCardControlTop,
+            {IdVoiceModeOff, IdVoiceModeTrack, IdVoiceModeMix}),
+    };
+}
+
 void LayoutSettingsDialog(DialogState* state, int width, int height) {
     RefreshSettingsButtons(state);
     ClampSettingsScroll(state, width, height);
@@ -2260,16 +2303,8 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
     HWND checkUpdates = GetDlgItem(state->window, IdCheckUpdates);
     HWND autoUpdate = GetDlgItem(state->window, IdAutoUpdate);
     HWND uiLanguage = GetDlgItem(state->window, IdUiLanguage);
-    HWND transcriptionWhisper = GetDlgItem(state->window, IdTranscriptionWhisper);
-    HWND transcriptionVot = GetDlgItem(state->window, IdTranscriptionVot);
     HWND votSubtitleLanguage = GetDlgItem(state->window, IdVotSubtitleLanguageEdit);
-    HWND subtitleOff = GetDlgItem(state->window, IdSubtitleModeOff);
-    HWND subtitleTrack = GetDlgItem(state->window, IdSubtitleModeTrack);
-    HWND subtitleBurn = GetDlgItem(state->window, IdSubtitleModeBurn);
     HWND voiceLanguage = GetDlgItem(state->window, IdVoiceLanguageEdit);
-    HWND voiceOff = GetDlgItem(state->window, IdVoiceModeOff);
-    HWND voiceTrack = GetDlgItem(state->window, IdVoiceModeTrack);
-    HWND voiceMix = GetDlgItem(state->window, IdVoiceModeMix);
     HWND voiceVolumeMinus = GetDlgItem(state->window, IdVoiceVolumeMinus);
     HWND voiceVolumePlus = GetDlgItem(state->window, IdVoiceVolumePlus);
     HWND transcriptionTools = GetDlgItem(state->window, IdTranscriptionOpenTools);
@@ -2286,24 +2321,14 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
         MoveWindow(autoUpdate, card.right - kSettingsCardPadding - 260, card.top + kSettingsCardControlTop, 260, 34, FALSE);
     }
 
-    card = SettingsTranscriptionEngineCardRect(state, width, height);
-    const int twoButtonWidth = std::max(120, static_cast<int>((card.right - card.left - 2 * kSettingsCardPadding - 12) / 2));
-    if (transcriptionWhisper) {
-        MoveWindow(transcriptionWhisper, card.left + kSettingsCardPadding, card.top + kSettingsCardControlTop, twoButtonWidth, 34, FALSE);
-    }
-    if (transcriptionVot) {
-        MoveWindow(transcriptionVot, card.left + kSettingsCardPadding + twoButtonWidth + 12, card.top + kSettingsCardControlTop, twoButtonWidth, 34, FALSE);
-    }
-    card = SettingsTranscriptionSubtitleCardRect(state, width, height);
-    const int transcriptionModeTop = card.top + kSettingsCardControlTop;
-    if (subtitleOff) {
-        MoveWindow(subtitleOff, card.left + kSettingsCardPadding, transcriptionModeTop, 86, 34, FALSE);
-    }
-    if (subtitleTrack) {
-        MoveWindow(subtitleTrack, card.left + kSettingsCardPadding + 98, transcriptionModeTop, 164, 34, FALSE);
-    }
-    if (subtitleBurn) {
-        MoveWindow(subtitleBurn, card.left + kSettingsCardPadding + 274, transcriptionModeTop, 142, 34, FALSE);
+    for (const SettingsSegmentGroup& group : SettingsSegmentGroups(state, width, height)) {
+        int x = group.track.left;
+        for (int id : group.ids) {
+            if (HWND button = GetDlgItem(state->window, id)) {
+                MoveWindow(button, x, group.track.top, kSegmentWidth, 34, FALSE);
+            }
+            x += kSegmentWidth;
+        }
     }
     card = SettingsTranscriptionLanguageCardRect(state, width, height);
     if (votSubtitleLanguage) {
@@ -2319,15 +2344,6 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
     if (voiceLanguage) {
         MoveWindow(voiceLanguage, card.left + kSettingsCardPadding, translationModeTop, 150, 34, FALSE);
     }
-    if (voiceOff) {
-        MoveWindow(voiceOff, card.left + kSettingsCardPadding + 166, translationModeTop, 86, 34, FALSE);
-    }
-    if (voiceTrack) {
-        MoveWindow(voiceTrack, card.left + kSettingsCardPadding + 264, translationModeTop, 142, 34, FALSE);
-    }
-    if (voiceMix) {
-        MoveWindow(voiceMix, card.left + kSettingsCardPadding + 418, translationModeTop, 118, 34, FALSE);
-    }
     const int voiceVolumeTop = card.top + 108;
     if (voiceVolumeMinus) {
         MoveWindow(voiceVolumeMinus, card.left + kSettingsCardPadding, voiceVolumeTop, 46, 34, FALSE);
@@ -2336,11 +2352,13 @@ void LayoutSettingsDialog(DialogState* state, int width, int height) {
         MoveWindow(voiceVolumePlus, card.left + kSettingsCardPadding + 118, voiceVolumeTop, 46, 34, FALSE);
     }
     card = SettingsTranslationLivelyCardRect(state, width, height);
-    if (HWND lively = GetDlgItem(state->window, IdLivelyVoice)) {
-        MoveWindow(lively, card.right - kSettingsCardPadding - 260, card.top + kSettingsCardControlTop, 260, 34, FALSE);
-    }
     if (HWND signOut = GetDlgItem(state->window, IdYandexSignOut)) {
-        MoveWindow(signOut, card.left + kSettingsCardPadding, card.top + kSettingsCardControlTop, 190, 34, FALSE);
+        MoveWindow(signOut, card.left + kSettingsCardPadding, card.top + kSettingsCardControlTop, 200, 34, FALSE);
+    }
+    if (HWND lively = GetDlgItem(state->window, IdLivelyVoice)) {
+        // Ends on the same line as the voice-mode switch above.
+        const int right = SettingsSegmentGroups(state, width, height).back().track.right;
+        MoveWindow(lively, right - 200, card.top + kSettingsCardControlTop, 200, 34, FALSE);
     }
     card = SettingsTranslationToolsCardRect(state, width, height);
     if (translationTools && ShowTranslationToolsCard(state)) {
@@ -3943,6 +3961,7 @@ void CreateSettingsControls(DialogState* state) {
     HWND ffmpegButton = CreateDarkButton(state->window, state->instance, ToolSetupButtonText().c_str(), IdFfmpeg, false);
     HWND transcriptionWhisperButton = CreateDarkButton(state->window, state->instance, L"Whisper", IdTranscriptionWhisper, state->workingConfig.transcriptionEngine == TranscriptionEngine::Whisper);
     HWND transcriptionVotButton = CreateDarkButton(state->window, state->instance, L"VOT", IdTranscriptionVot, state->workingConfig.transcriptionEngine == TranscriptionEngine::Vot);
+    MarkSegmentButtons({transcriptionWhisperButton, transcriptionVotButton});
     HWND votSubtitleLanguageEdit = CreateDarkButton(
         state->window,
         state->instance,
@@ -3955,6 +3974,7 @@ void CreateSettingsControls(DialogState* state) {
     HWND subtitleOffButton = CreateDarkButton(state->window, state->instance, L"dialog.off", IdSubtitleModeOff, state->workingConfig.subtitleFfmpegMode == SubtitleFfmpegMode::Off);
     HWND subtitleTrackButton = CreateDarkButton(state->window, state->instance, SubtitleFfmpegModeDisplayText(SubtitleFfmpegMode::SubtitleTrack).c_str(), IdSubtitleModeTrack, state->workingConfig.subtitleFfmpegMode == SubtitleFfmpegMode::SubtitleTrack);
     HWND subtitleBurnButton = CreateDarkButton(state->window, state->instance, SubtitleFfmpegModeDisplayText(SubtitleFfmpegMode::BurnIn).c_str(), IdSubtitleModeBurn, state->workingConfig.subtitleFfmpegMode == SubtitleFfmpegMode::BurnIn);
+    MarkSegmentButtons({subtitleOffButton, subtitleTrackButton, subtitleBurnButton});
     HWND voiceLanguageEdit = CreateDarkButton(
         state->window,
         state->instance,
@@ -3965,6 +3985,7 @@ void CreateSettingsControls(DialogState* state) {
     HWND voiceOffButton = CreateDarkButton(state->window, state->instance, L"dialog.off", IdVoiceModeOff, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Off);
     HWND voiceTrackButton = CreateDarkButton(state->window, state->instance, VoiceOverFfmpegModeDisplayText(VoiceOverFfmpegMode::AudioTrack).c_str(), IdVoiceModeTrack, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::AudioTrack);
     HWND voiceMixButton = CreateDarkButton(state->window, state->instance, VoiceOverFfmpegModeDisplayText(VoiceOverFfmpegMode::Mix).c_str(), IdVoiceModeMix, state->workingConfig.voiceOverFfmpegMode == VoiceOverFfmpegMode::Mix);
+    MarkSegmentButtons({voiceOffButton, voiceTrackButton, voiceMixButton});
     HWND voiceVolumeMinusButton = CreateDarkButton(state->window, state->instance, L"-", IdVoiceVolumeMinus, false);
     HWND voiceVolumePlusButton = CreateDarkButton(state->window, state->instance, L"+", IdVoiceVolumePlus, false);
     HWND transcriptionToolsButton = CreateDarkButton(state->window, state->instance, L"dialog.open_tools", IdTranscriptionOpenTools, false);
@@ -5316,7 +5337,10 @@ LRESULT CALLBACK DialogButtonProc(HWND window, UINT message, WPARAM wParam, LPAR
     case WM_PAINT:
         {
             PaintBuffered(window, [state](HDC dc, const RECT& client) {
-                if (state) {
+                if (state && state->segment) {
+                    UiRenderer::DrawSegment(dc, client, state->text.c_str(), state->primary, state->pressed, state->hot, state->enabled,
+                        state->segmentFirst, state->segmentLast);
+                } else if (state) {
                     UiRenderer::DrawButton(
                         dc,
                         client,

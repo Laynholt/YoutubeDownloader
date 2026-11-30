@@ -194,6 +194,44 @@ void UiRenderer::DrawButton(
     graphics.DrawString(translated.c_str(), -1, &font, textRect, &format, &textBrush);
 }
 
+void UiRenderer::DrawSegment(HDC dc, const RECT& rect, const wchar_t* text, bool selected, bool pressed, bool hot, bool enabled,
+    bool first, bool last) {
+    Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+    // Each segment draws its slice of the shared track; inner edges run past the window so only the ends are rounded.
+    SolidBrush cardBrush(kPanel2);
+    graphics.FillRectangle(&cardBrush, static_cast<INT>(rect.left), static_cast<INT>(rect.top),
+        static_cast<INT>(rect.right - rect.left), static_cast<INT>(rect.bottom - rect.top));
+    GraphicsPath track;
+    AddRoundedRect(track, {first ? rect.left : rect.left - 16, rect.top, last ? rect.right - 1 : rect.right + 16, rect.bottom - 1}, 8);
+    SolidBrush trackBrush(Color(255, 42, 42, 46));
+    Pen trackPen(Color(255, 58, 58, 64), 1.0f);
+    graphics.FillPath(&trackBrush, &track);
+    graphics.DrawPath(&trackPen, &track);
+
+    if (enabled && (selected || hot || pressed)) {
+        GraphicsPath path;
+        AddRoundedRect(path, {rect.left + 3, rect.top + 3, rect.right - 4, rect.bottom - 4}, 6);
+        SolidBrush fill(selected
+            ? (pressed ? kAccentPressed : (hot ? Color(255, 242, 88, 101) : kAccent))
+            : (pressed ? Color(255, 46, 46, 51) : Color(255, 54, 54, 60)));
+        graphics.FillPath(&fill, &path);
+    }
+
+    FontFamily family(L"Segoe UI");
+    Font font(&family, 10.0f, Gdiplus::FontStyleRegular, UnitPoint);
+    SolidBrush textBrush(!enabled ? Color(255, 110, 110, 116) : (selected ? kText : Color(255, 200, 200, 206)));
+    RectF textRect(static_cast<Gdiplus::REAL>(rect.left), static_cast<Gdiplus::REAL>(rect.top),
+        static_cast<Gdiplus::REAL>(rect.right - rect.left), static_cast<Gdiplus::REAL>(rect.bottom - rect.top));
+    StringFormat format;
+    format.SetAlignment(StringAlignment::StringAlignmentCenter);
+    format.SetLineAlignment(StringAlignment::StringAlignmentCenter);
+    const std::wstring translated = Localization::UiText(text);
+    graphics.DrawString(translated.c_str(), -1, &font, textRect, &format, &textBrush);
+}
+
 void UiRenderer::DrawPopupMenu(HDC dc, const RECT& rect, const std::vector<PopupMenuItem>& items, UINT hoveredItemId) {
     if (!dc) {
         return;

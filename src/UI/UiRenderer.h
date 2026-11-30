@@ -34,5 +34,8 @@ void DrawButton(
     bool enabled = true,
     bool onCard = false
 );
+// One option of a segmented switch; its track is drawn by the parent (fill 42,42,46).
+void DrawSegment(HDC dc, const RECT& rect, const wchar_t* text, bool selected, bool pressed, bool hot, bool enabled,
+    bool first, bool last);
 void DrawPopupMenu(HDC dc, const RECT& rect, const std::vector<PopupMenuItem>& items, UINT hoveredItemId);
 }
