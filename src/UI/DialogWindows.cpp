@@ -215,6 +215,7 @@ struct ScrollTextState {
     bool draggingThumb = false;
     int dragStartY = 0;
     int dragStartScrollY = 0;
+    bool monospace = false;
 };
 
 struct LogLineLayout {
@@ -286,6 +287,8 @@ struct DialogState {
     std::wstring title;
     std::wstring subtitle;
     std::wstring message;
+    wchar_t iconGlyph = 0;  // 0: picked from the dialog type
+    bool warningTone = false;
     std::wstring primaryButtonText;
     std::wstring cancelButtonText;
     const AppPaths* paths = nullptr;
@@ -689,6 +692,13 @@ HFONT CreateUiFont(int height = -16, int weight = FW_NORMAL) {
     font.lfHeight = height;
     font.lfWeight = weight;
     wcscpy_s(font.lfFaceName, L"Segoe UI");
+    return CreateFontIndirectW(&font);
+}
+
+HFONT CreateMonoFont(int height) {
+    LOGFONTW font = {};
+    font.lfHeight = height;
+    wcscpy_s(font.lfFaceName, L"Consolas");
     return CreateFontIndirectW(&font);
 }
 
@@ -1723,9 +1733,10 @@ void RefreshSettingsButtons(DialogState* state) {
     SetDarkButtonEnabled(state->window, IdTranslationOpenTools, ShowTranslationToolsCard(state));
 }
 
-HWND CreateScrollText(HWND parent, HINSTANCE instance, const std::wstring& text) {
+HWND CreateScrollText(HWND parent, HINSTANCE instance, const std::wstring& text, bool monospace = false) {
     auto* state = new ScrollTextState{};
     state->text = text;
+    state->monospace = monospace;
 
     HWND view = CreateWindowExW(
         0,
@@ -2463,14 +2474,36 @@ void DrawDialogBackground(HDC dc, const RECT& client) {
     UiRenderer::DrawPanel(dc, panel);
 }
 
+void DrawRoundedPanel(HDC dc, const RECT& rect, Gdiplus::Color fill, Gdiplus::Color border, int radius);
+HFONT CreateIconFont(int height);
+void DrawIconGlyph(HDC dc, const RECT& box, wchar_t glyph, COLORREF color, HFONT iconFont);
+
+constexpr int kMessageTextLeft = 80;
+
+void DrawMessageIcon(const DialogState* state, HDC dc) {
+    const bool error = state->type == DialogType::Error;
+    const bool warning = !error && state->warningTone;
+    const Gdiplus::Color fill = error ? Gdiplus::Color(255, 56, 37, 41) : warning ? Gdiplus::Color(255, 58, 46, 24) : Gdiplus::Color(255, 31, 51, 80);
+    const Gdiplus::Color border = error ? Gdiplus::Color(255, 122, 58, 66) : warning ? Gdiplus::Color(255, 120, 92, 40) : Gdiplus::Color(255, 45, 74, 112);
+    const COLORREF glyphColor = error ? RGB(255, 190, 198) : warning ? RGB(240, 200, 120) : RGB(140, 188, 240);
+    const wchar_t glyph = state->iconGlyph ? state->iconGlyph : (error || warning ? L'\xE7BA' : L'\xE946');  // Warning : Info
+
+    const RECT box = {24, 26, 66, 68};
+    DrawRoundedPanel(dc, box, fill, border, 10);
+    HFONT iconFont = CreateIconFont(-20);
+    DrawIconGlyph(dc, box, glyph, glyphColor, iconFont);
+    DeleteObject(iconFont);
+}
+
 void DrawMessageDialog(DialogState* state, HDC dc, const RECT& client) {
     DrawDialogBackground(dc, client);
 
     HFONT titleFont = CreateUiFont(-18, FW_SEMIBOLD);
     HFONT textFont = CreateUiFont(-15, FW_NORMAL);
 
-    RECT titleRect = {24, 28, client.right - 24, 56};
-    DrawTextBlock(dc, state->title, titleRect, kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawMessageIcon(state, dc);
+    RECT titleRect = {kMessageTextLeft, 24, client.right - 24, 50};
+    DrawTextBlock(dc, state->title, titleRect, kTextColor, titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     const std::wstring subtitle = !state->subtitle.empty()
         ? state->subtitle
@@ -2479,8 +2512,8 @@ void DrawMessageDialog(DialogState* state, HDC dc, const RECT& client) {
         : (state->type == DialogType::Confirmation
             ? L"dialog.application_update_is_available"
             : L"dialog.application_information");
-    RECT subtitleRect = {24, 56, client.right - 24, 82};
-    DrawTextBlock(dc, subtitle, subtitleRect, kMutedTextColor, textFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT subtitleRect = {kMessageTextLeft, 50, client.right - 24, 72};
+    DrawTextBlock(dc, subtitle, subtitleRect, kMutedTextColor, textFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (state->inputResult) {
         UiRenderer::DrawInputFrame(dc, MessageInputFrameRect(client.right, client.bottom), kCookieInputColor);
     }
@@ -2488,8 +2521,6 @@ void DrawMessageDialog(DialogState* state, HDC dc, const RECT& client) {
     DeleteObject(titleFont);
     DeleteObject(textFont);
 }
-
-void DrawRoundedPanel(HDC dc, const RECT& rect, Gdiplus::Color fill, Gdiplus::Color border, int radius);
 
 constexpr int kAffectedDialogWidth = 640;
 constexpr int kAffectedPadding = 28;
@@ -3323,7 +3354,7 @@ void DrawSettingsDialog(DialogState* state, HDC dc, const RECT& client) {
 
 void CreateMessageControls(DialogState* state) {
     if (state->type != DialogType::AffectedFiles) {
-        state->scrollText = CreateScrollText(state->window, state->instance, state->message);
+        state->scrollText = CreateScrollText(state->window, state->instance, state->message, state->type == DialogType::Error);
     }
     if (state->type == DialogType::Confirmation || state->type == DialogType::AffectedFiles) {
         const std::wstring cancelText = state->cancelButtonText.empty() ? L"dialog.later" : state->cancelButtonText;
@@ -3731,6 +3762,7 @@ bool ShowYandexLogin(DialogState* settings) {
         prompt->owner = settings->window;
         prompt->title = L"dialog.yandex_login";
         prompt->subtitle = L"dialog.yandex_login_subtitle";
+        prompt->iconGlyph = L'\xE8D7';  // Permissions (key)
         prompt->message = L"dialog.yandex_login_instructions";
         prompt->primaryButtonText = L"dialog.yandex_login_confirm";
         prompt->cancelButtonText = L"dialog.cancel";
@@ -5360,7 +5392,7 @@ LRESULT CALLBACK ScrollTextProc(HWND window, UINT message, WPARAM wParam, LPARAM
             PaintBuffered(window, [window, state](HDC dc, const RECT& client) {
                 UiRenderer::DrawInputFrame(dc, client);
 
-                HFONT font = CreateUiFont(-15, FW_NORMAL);
+                HFONT font = state->monospace ? CreateMonoFont(-14) : CreateUiFont(-15, FW_NORMAL);
                 const int textWidth = std::max(40, static_cast<int>(client.right - client.left) - 38);
                 const int textHeight = MeasureTextHeight(dc, font, state->text, textWidth);
                 state->contentHeight = textHeight + kScrollTextTopPadding + kScrollTextBottomPadding;
@@ -5976,6 +6008,7 @@ bool ShowConfirmationDialog(
     state->owner = owner;
     state->title = title;
     state->message = message;
+    state->iconGlyph = L'\xE896';  // Download: the only caller offers an app update
     bool confirmed = false;
     state->savedResult = &confirmed;
     ShowModal(state, 560, 360);
@@ -6012,6 +6045,7 @@ bool ShowToolReadinessDialog(HWND owner, HINSTANCE instance, ToolReadinessIssue 
     state->owner = owner;
     state->title = content.title;
     state->subtitle = L"dialog.a_tool_required_for_this_action_is_missing";
+    state->warningTone = true;
     state->message = content.message;
     state->primaryButtonText = content.openToolsText;
     state->cancelButtonText = content.cancelText;
