@@ -122,6 +122,7 @@ private:
     void StartPreviewFetch();
     void StartPreviewLoadingText();
     void StopPreviewLoadingText();
+    void UpdateUrlInputEnabled();
     void UpdatePreviewLoadingText();
     void EnqueueCurrentUrl();
     bool ShowAndSaveSettings(SettingsInitialSection initialSection = SettingsInitialSection::Downloads);

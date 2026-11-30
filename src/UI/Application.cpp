@@ -1062,6 +1062,7 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
     Localization::SetActive(Localization::Load(*m_paths, m_config.uiLanguage));
 
     CreateControls();
+    UpdateUrlInputEnabled();
     InitializeBackend();
 
     ShowWindow(m_window, showCommand);
@@ -1090,6 +1091,9 @@ bool Application::HandleMainWindowShortcut(const MSG& message) {
         return false;
     }
 
+    if (!m_ytDlpReady) {
+        return false;  // links are accepted only once yt-dlp is ready
+    }
     const bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (controlDown && (message.wParam == 'V' || message.wParam == 'v')) {
         PasteReplacingEditText(m_urlEdit);
@@ -1380,6 +1384,13 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, kTextColor);
+            if (reinterpret_cast<HWND>(lParam) == m_urlEdit) {
+                // A disabled edit asks for static colours; keep it looking like the input field.
+                SetBkMode(dc, OPAQUE);
+                SetBkColor(dc, kInputColor);
+                SetTextColor(dc, kMutedTextColor);
+                return reinterpret_cast<INT_PTR>(m_panelBrush);
+            }
             if (reinterpret_cast<HWND>(lParam) == m_previewTitle ||
                 reinterpret_cast<HWND>(lParam) == m_queuePlaceholder) {
                 SetBkColor(dc, kPanelColor);
@@ -1535,6 +1546,7 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             }
             m_ytDlpReady = result.ready;
             m_ytDlpStatus = result.status;
+            UpdateUrlInputEnabled();
             if (m_paths && result.latestRelease.found && !result.latestCheckAt.empty()) {
                 m_config.lastYtDlpCheckAt = result.latestCheckAt;
                 m_config.lastYtDlpVersion = result.latestRelease.version;
@@ -2559,8 +2571,17 @@ void Application::StopPreviewLoadingText() {
         KillTimer(m_window, kPreviewLoadingTimer);
     }
     m_previewLoading = false;
+    UpdateUrlInputEnabled();
+}
+
+void Application::UpdateUrlInputEnabled() {
+    for (HWND control : {m_urlEdit, m_pasteButton}) {
+        if (control) {
+            EnableWindow(control, m_ytDlpReady);
+        }
+    }
     if (m_downloadButton) {
-        EnableWindow(m_downloadButton, TRUE);
+        EnableWindow(m_downloadButton, m_ytDlpReady && !m_previewLoading);
     }
 }
 
